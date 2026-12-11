@@ -943,16 +943,14 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
             tbl("tool_calls")
         ))?;
     }
-    if kind == SESSION && expected >= 17 {
-        conn.prepare(&format!(
-            "SELECT normalized_usage,origin_session FROM {} LIMIT 0",
-            tbl("model_requests")
-        ))?;
-        conn.prepare(&format!(
-            "SELECT normalized_usage FROM {} LIMIT 0",
-            tbl("request_metric_deltas")
-        ))?;
-    }
+    let accounting: &[(&str, &str)] = if kind == SESSION && expected >= 17 {
+        &[
+            ("model_requests", "normalized_usage origin_session"),
+            ("request_metric_deltas", "normalized_usage"),
+        ]
+    } else {
+        &[]
+    };
     for &(table, required) in tables
         .iter()
         .chain(added)
@@ -971,6 +969,7 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
         .chain(edits)
         .chain(removed)
         .chain(receipts)
+        .chain(accounting)
     {
         let resolved = tbl(table);
         let actual = columns
