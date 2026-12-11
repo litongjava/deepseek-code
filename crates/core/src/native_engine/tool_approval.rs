@@ -400,6 +400,20 @@ impl ToolLoopExecutor {
                 .request_toolscript_approval(bridge, tool, input, id, hook_asks)
                 .await;
         }
+        // All approval hosts receive the same concrete destination. The GitHub
+        // tool checks this summary again before a push, even if gh changed hosts.
+        let push_input;
+        let input =
+            if tool == "GitHub" && input["operation"] == "pr_create" && input["push"] == true {
+                push_input = Box::pin(crate::tools::github::push_approval_input(
+                    &self.workspace_cwd,
+                    input,
+                ))
+                .await?;
+                &push_input
+            } else {
+                input
+            };
         let reviewed_policy = self
             .permission_manager
             .as_ref()

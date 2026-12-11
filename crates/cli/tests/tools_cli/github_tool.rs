@@ -25,6 +25,7 @@ enum Scenario {
     Read,
     /// Discover the tool, then attempt a mutation that must be refused.
     Mutation,
+    PushApproval,
 }
 
 #[derive(Clone)]
@@ -201,6 +202,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                     "pr_list",
                     "pr_view",
                     "pr_status",
+                    "pr_prepare",
                     "pr_create",
                     "pr_comment",
                     "pr_merge",
@@ -233,6 +235,11 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                         "body":"a body that must never leave this machine"
                     }),
                 )]),
+                Scenario::PushApproval => calls_frame(&[(
+                    "gh-mutation",
+                    "GitHub",
+                    json!({"operation":"pr_create","repo":"upstream/demo","title":"Do not submit","push":true}),
+                )]),
             }
         }
         // The call ran and returned. A read is normalized JSON; a blocked
@@ -250,7 +257,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                     assert_eq!(result["repository"]["name_with_owner"], "octo/demo");
                     assert_eq!(result["repository"]["owner"], "octo");
                 }
-                Scenario::Mutation => {
+                Scenario::Mutation | Scenario::PushApproval => {
                     // A refused call returns a plain explanation instead of a
                     // tool result, and it must never look like a success.
                     let text = result.to_lowercase();
@@ -603,6 +610,53 @@ async fn plan_mode_blocks_a_github_mutation_without_running_gh() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].is_error, 1, "{rows:?}");
     assert!(rows[0].input.contains("issue_create"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn github_push_approval_reports_resolved_branch_and_destination_before_any_write() {
+    let h = harness(Scenario::PushApproval).await;
+    let root = h.root.path();
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["init", "-b", "feat/proposal"])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    deepseek_code_core::data_layout::write_config_file(h.data.join("config/settings.json"),json!({"hooks":{
+        "PermissionRequest":[{"matcher":"GitHub","hooks":[{"type":"command","shell":"sh","command":"cat > push-review.json; echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"denied test push\"}}}'"}]}]
+    }}).to_string()).unwrap();
+    let run = run_cli(
+        &h.data,
+        root,
+        &uuid::Uuid::new_v4().to_string(),
+        std::path::Path::new(&h.path),
+        &["--permission-mode", "ask"],
+        "request a draft PR",
+        &[],
+        &h.fixture,
+    )
+    .await
+    .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let review: Value =
+        serde_json::from_slice(&std::fs::read(root.join("push-review.json")).unwrap()).unwrap();
+    assert_eq!(
+        review["tool_input"]["approval_summary"],
+        "push feat/proposal to octo/demo on github.com"
+    );
+    assert_eq!(review["tool_input"]["head"], "feat/proposal");
+    let argv = std::fs::read_to_string(root.join("gh-argv.log")).unwrap();
+    assert_eq!(argv.lines().take(2).collect::<Vec<_>>(), ["repo", "view"]);
+    assert_eq!(
+        argv.lines().count(),
+        4,
+        "only read-only push resolution may run: {argv}"
+    );
 }
 
 #[tokio::test]

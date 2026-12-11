@@ -6,8 +6,11 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod create;
+mod prepare;
 mod review_threads;
 mod status;
+mod workflow;
 
 /// One step of a multi-invocation fake `gh`.
 struct Step {
@@ -353,38 +356,20 @@ async fn issue_create_passes_the_body_literally_on_stdin() {
 
 #[tokio::test]
 async fn pr_create_returns_only_confirmation_fields_from_gh_view() {
-    let fake = Fake::new();
-    let url = "https://github.com/octo/demo/pull/66";
-    let sha = "8bb8129743926c03837ed92b066df26e4b307f8d";
-    let body = "Already submitted.\n".repeat(130);
-    fake.sequence(&[
-        Step {
-            stdout: url.into(),
-            stderr: String::new(),
-            exit: 0,
-        },
-        Step {
-            stdout: json!({
-                "number":66, "url":url, "title":"Feature", "body":body, "state":"OPEN",
-                "isDraft":true, "headRefName":"feature", "baseRefName":"main", "headRefOid":sha
-            })
-            .to_string(),
-            stderr: String::new(),
-            exit: 0,
-        },
-    ]);
-    let result = fake
-        .run(json!({"operation":"pr_create", "title":"Feature", "body":body}))
-        .await;
+    use workflow::*;
+    let fake = fixture();
+    let sha = git(&fake, &["rev-parse", "HEAD"]);
+    set(&fake, "remote", json!({"commit":{"sha":sha}}));
+    let result = fake.run(create_input()).await;
     assert_eq!(
         result,
         json!({
-            "outcome":"succeeded", "number":66, "url":url, "head":"feature", "base":"main",
-            "head_sha":sha, "draft":true, "state":"open"
+            "outcome":"succeeded", "number":66, "url":URL, "head":"feat/test", "base":"main",
+            "head_sha":sha, "draft":true, "state":"open", "pushed":false
         })
     );
-    assert_eq!(fake.invocations(), 2);
-    let argv = fake.argv_at(2);
+    let calls = text(&fake, "calls");
+    let argv: Vec<_> = calls.lines().last().unwrap().split_whitespace().collect();
     assert_eq!(argv[..4], ["pr", "view", "66", "--json"]);
     for field in ["headRefName", "baseRefName", "headRefOid"] {
         assert!(argv[4].split(',').any(|arg| arg == field), "{argv:?}");

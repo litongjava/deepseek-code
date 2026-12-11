@@ -18,8 +18,14 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+mod create;
+mod pr_context;
+mod pr_reads;
+mod prepare;
 mod review_threads;
 mod status;
+
+pub(crate) use create::push_approval_input;
 
 /// The operations this tool exposes. Anything else is refused before running.
 const OPERATIONS: &[&str] = &[
@@ -31,6 +37,7 @@ const OPERATIONS: &[&str] = &[
     "pr_list",
     "pr_view",
     "pr_status",
+    "pr_prepare",
     "pr_create",
     "pr_comment",
     "pr_merge",
@@ -46,6 +53,7 @@ const READ_OPERATIONS: &[&str] = &[
     "pr_list",
     "pr_view",
     "pr_status",
+    "pr_prepare",
     "pr_review_threads",
 ];
 
@@ -231,11 +239,11 @@ pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read and write GitHub issues, pull requests and repository details through the gh CLI".into()),
         name: "GitHub".into(),
-        description: "Read and write GitHub issues, pull requests and repository details through the signed-in `gh` CLI. Operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_status, pr_create, pr_comment, pr_merge; pr_review_threads, pr_reply, pr_resolve_thread. Reads return normalized JSON. pr_status summarizes mergeability, reviews, changes and checks, including log tails for up to three failed Actions checks; omit number for the current branch. issue_list and pr_list use page/per_page and return next_page; only issue_list accepts a labels filter. pr_review_threads uses cursor/per_page and returns next_cursor, the PR-wide total_count and this page's unresolved_count before filtering. It includes up to 30 comments per thread. Use a returned thread_id to reply or change its resolved state. Writes pass body text on stdin and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\"; check GitHub before trying again. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. pr_merge accepts match_head_commit as a safety guard and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
+        description: "Read and write GitHub issues, pull requests and repository details through the signed-in `gh` CLI. Operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_status, pr_prepare, pr_create, pr_comment, pr_merge; pr_review_threads, pr_reply, pr_resolve_thread. Reads return normalized JSON. pr_prepare checks a branch before submission; pr_create can push it and reuses an existing PR to the same base. For these two operations the target defaults to the fork parent, otherwise the current repository. pr_status summarizes mergeability, reviews, changes and checks, including log tails for up to three failed Actions checks; omit number for the current branch. issue_list and pr_list use page/per_page and return next_page; only issue_list accepts a labels filter. pr_review_threads uses cursor/per_page and returns next_cursor, the PR-wide total_count and this page's unresolved_count before filtering. It includes up to 30 comments per thread. Use a returned thread_id to reply or change its resolved state. Writes pass body text on stdin and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\"; check GitHub before trying again. Use repo:\"owner/name\" for another repository. pr_merge accepts match_head_commit as a safety guard and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
-                "operation":{"type":"string","enum":OPERATIONS,"description":"Which GitHub operation to run."},
+                "operation":{"type":"string","enum":OPERATIONS,"description":"Use pr_prepare before opening a PR to inspect auth, fork/target, local and remote head, comparison, existing PRs and templates. pr_create reuses an existing open PR to the same base; otherwise the head must already match or push must be true."},
                 "repo":{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$","description":"Repository as owner/name. Omit to use the repository of the current directory."},
                 "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_view, issue_comment, pr_view, pr_comment, pr_merge and pr_review_threads."},
                 "log_lines":{"type":"integer","minimum":0,"maximum":status::MAX_LOG_LINES,"default":status::DEFAULT_LOG_LINES,"description":"For pr_status, last lines per failed Actions log (also byte-limited). Use 0 to skip fetching logs."},
@@ -247,8 +255,11 @@ pub(super) fn definition() -> super::ToolDefinition {
                 "body":{"type":"string","description":format!("Body text for create, comment or pr_reply. Replies require non-blank text. Sent on stdin; at most {MAX_WRITE_BODY} bytes. pr_merge does not take a body.")},
                 "labels":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Labels to add on create, or to filter issue_list by. pr_list does not accept labels: the GitHub REST pull request list has no label parameter, so passing labels with pr_list is refused before gh runs."},
                 "state":{"type":"string","enum":["open","closed","all"],"default":"open","description":"State filter for issue_list and pr_list."},
-                "base":{"type":"string","description":"Base branch for pr_create."},
-                "head":{"type":"string","description":"Head branch for pr_create."},
+                "base":{"type":"string","description":"Base branch for pr_prepare/pr_create. Defaults to the target's default branch; target defaults to the fork parent or current repository."},
+                "head":{"type":"string","description":"Local head branch for pr_prepare/pr_create; defaults to the current branch. Fork heads are qualified automatically."},
+                "push":{"type":"boolean","default":false,"description":"For pr_create, push the local branch to the head repository before creating, with gh's git protocol and without force."},
+                "draft":{"type":"boolean","default":false,"description":"For pr_create, open the PR as a draft."},
+                "approval_summary":{"type":"string","description":"Filled by the approval host for pr_create with push. Omit on tool calls. If supplied it must match the resolved push destination."},
                 "merge_method":{"type":"string","enum":["merge","squash","rebase"],"default":"merge","description":"How pr_merge combines the commits. There is no force, admin or branch-deletion option."},
                 "match_head_commit":{"type":"string","description":"Commit SHA the pull request head must still match for pr_merge to proceed."},
                 "page":{"type":"integer","minimum":1,"maximum":MAX_PAGE,"default":1,"description":"Page number for issue_list and pr_list."},
@@ -292,6 +303,16 @@ pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str
     );
     if READ_OPERATIONS.contains(&operation.as_str()) {
         return read(&program, cwd, &operation, repo.as_deref(), &input, timeout).await;
+    }
+    if operation == "pr_create" {
+        return Box::pin(create::execute(
+            &program,
+            cwd,
+            repo.as_deref(),
+            &input,
+            timeout,
+        ))
+        .await;
     }
     write(&program, cwd, &operation, repo.as_deref(), &input, timeout).await
 }
@@ -427,6 +448,7 @@ async fn run_gh(
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PAGER", "cat")
         .env("PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     super::bash_process::run_raw(&mut command, timeout, MAX_RESPONSE_BYTES, stdin).await
 }
@@ -530,6 +552,7 @@ async fn read(
                 }
             })
         }
+        "pr_prepare" => Box::pin(prepare::read(program, cwd, repo, input, timeout)).await,
         "pr_status" => status::read(program, cwd, repo, input, timeout).await,
         "pr_review_threads" => review_threads::list(program, cwd, repo, input, timeout).await,
         _ => list(program, cwd, operation, repo, input, timeout).await,
@@ -1149,6 +1172,9 @@ fn write_arguments(
     }
     if let Some(head) = optional_text(input, "head")? {
         args.extend(["--head".to_owned(), head]);
+    }
+    if operation == "pr_create" && input["draft"] == true {
+        args.push("--draft".into());
     }
     for label in labels(input)? {
         args.extend(["--label".to_owned(), label]);

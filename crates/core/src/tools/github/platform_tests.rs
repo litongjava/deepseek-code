@@ -15,6 +15,7 @@ fn only_read_operations_are_classified_as_reads() {
         "pr_list",
         "pr_view",
         "pr_status",
+        "pr_prepare",
         "pr_review_threads",
     ] {
         assert!(super::is_read_operation(Some(operation)), "{operation}");

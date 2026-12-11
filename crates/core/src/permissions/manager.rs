@@ -1884,6 +1884,7 @@ mod policy_tests {
             "issue_view",
             "pr_list",
             "pr_view",
+            "pr_prepare",
         ] {
             let mut call = context("GitHub");
             call.tool_input = serde_json::json!({"operation":operation});
