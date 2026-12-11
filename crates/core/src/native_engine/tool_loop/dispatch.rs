@@ -966,6 +966,18 @@ impl ToolLoopExecutor {
         self.file_state.record(&key, store.as_deref());
     }
 
+    pub(super) fn forget_codegraph_view(&self, file_path: &str) {
+        self.file_state.views.forget(&self.file_key(file_path));
+    }
+
+    pub(super) fn record_codegraph_view(&self, project: &std::path::Path, preview: &str) {
+        let root = project
+            .ancestors()
+            .find(|path| path.join(".codegraph").is_dir())
+            .unwrap_or(project);
+        self.file_state.views.record(root, preview);
+    }
+
     pub(super) fn record_codegraph_result(&mut self, name: &str, input: &Value, output: &str, failed: bool) {
         if failed || name != "mcp__codegraph__codegraph_explore" {
             return;

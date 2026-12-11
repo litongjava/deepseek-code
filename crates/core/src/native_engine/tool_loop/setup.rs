@@ -239,11 +239,7 @@ impl ToolLoopExecutor {
     }
 
     pub fn with_conv_id(mut self, conv_id: String) -> Self {
-        if self
-            .executor_history
-            .as_ref()
-            .is_some_and(|h| h.id() != conv_id)
-        {
+        if self.conv_id.as_ref().is_some_and(|id| *id != conv_id) {
             self.executor_history = None;
             self.file_state = Default::default();
         }
@@ -468,7 +464,11 @@ impl ToolLoopExecutor {
             "Executor transcript belongs to another session"
         );
         self.file_state.session = match &history {
-            ExecutorHistory::Session(s) => Some(s.clone()),
+            ExecutorHistory::Session(s) => {
+                self.file_state.views =
+                    super::super::file_state::CodegraphViews::for_session(s.address());
+                Some(s.clone())
+            }
             ExecutorHistory::Shared(..) => None,
         };
         if let Some(hooks) = self.hooks.as_mut() {

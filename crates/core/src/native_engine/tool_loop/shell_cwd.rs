@@ -456,6 +456,19 @@ impl ToolLoopExecutor {
         Some(root.join("state/shell-cwd").join(session))
     }
 
+    pub(super) fn shell_result_cwd(&self) -> String {
+        self.shell_cwd_batch
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|batch| batch.start_cwd.clone()))
+            .unwrap_or_else(|| {
+                read_shell_cwd_snapshot(
+                    self.shell_cwd_state_path().as_deref(),
+                    self.get_workspace_cwd(),
+                )
+            })
+    }
+
     pub(super) fn begin_turn_shell_cwd_batch(&self, calls: &[PendingToolCall]) -> Option<TurnShellCwdGuard> {
         if count_foreground_bash_calls(calls) < 2 {
             return None;

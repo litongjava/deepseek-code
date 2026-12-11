@@ -942,7 +942,7 @@ impl ToolLoopExecutor {
                         );
                         let mcp = self.mcp_outputs.remove(&tc.id);
                         let mcp =
-                            self.finish_mcp_output(&tc.id, &tc.name, &output_str, is_error, mcp)?;
+                            self.finish_mcp_output(&tc.id, &tc.name, &actual_input, &output_str, is_error, mcp)?;
                         if !is_error {
                             if let Some(manager) = &self.permission_manager {
                                 manager.record_tool_success(self.conv_id.as_deref().unwrap_or(""));

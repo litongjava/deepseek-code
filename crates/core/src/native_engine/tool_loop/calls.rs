@@ -762,19 +762,37 @@ impl ToolLoopExecutor {
         } else {
             self.unsaved_override(&call.name, output, Some(&call.id))
         };
-        if let Some(text) = view {
+        let text = if let Some(text) = view {
             self.projected_results
                 .record(&call.provider_id, &Value::String(text.clone()));
-            Ok(text)
+            text
         } else {
-            Ok(self.ordinary_preview(&call.name, output, Some(&call.id)))
+            self.ordinary_preview(&call.name, output, Some(&call.id))
+        };
+        if !failed && is_foreground_bash_call(&call.name, input) && text.contains("**Source Code**")
+        {
+            if let Some(command) = input["command"].as_str() {
+                let raw = serde_json::from_str::<Value>(output).ok();
+                let dir = raw
+                    .as_ref()
+                    .and_then(|v| v["cwd"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.shell_result_cwd());
+                if let Some(project) =
+                    codegraph_explore_project(command, std::path::Path::new(&dir))
+                {
+                    self.record_codegraph_view(&project, &text);
+                }
+            }
         }
+        Ok(text)
     }
 
     pub(super) fn finish_mcp_output(
         &mut self,
         id: &str,
         name: &str,
+        input: &Value,
         display: &str,
         failed: bool,
         content: Option<McpOutput>,
@@ -822,6 +840,11 @@ impl ToolLoopExecutor {
                 })?;
         }
         content.content = model;
+        if !failed && name == "mcp__codegraph__codegraph_explore" {
+            let project = std::path::Path::new(&self.workspace_cwd)
+                .join(input["projectPath"].as_str().unwrap_or(""));
+            self.record_codegraph_view(&project, &content.openai_text());
+        }
         Ok(Some(content))
     }
 
@@ -855,6 +878,13 @@ impl ToolLoopExecutor {
             tool_name,
             "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
         ) {
+            if tool_name == "Read" {
+                self.file_state.views.annotate(
+                    std::path::Path::new(&self.workspace_cwd),
+                    tool_input,
+                    &mut value,
+                );
+            }
             if tool_name == "Read" && tool_input.get("files").is_some_and(Value::is_array) {
                 if self.file_state.session.is_none() {
                     if let Some(entries) = value.get("files").and_then(Value::as_array) {
@@ -874,10 +904,19 @@ impl ToolLoopExecutor {
                 if tool_name != "Read" || self.file_state.session.is_none() {
                     self.record_seen_file(file_path);
                 }
+                if tool_name != "Read" {
+                    self.forget_codegraph_view(file_path);
+                }
             }
         } else if tool_name == "ApplyPatch" && value["success"].as_bool() == Some(true) {
             if let Some(applied) = value.get("applied").and_then(Value::as_array) {
                 for entry in applied {
+                    for path in [entry["path"].as_str(), entry["destination"].as_str()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.forget_codegraph_view(path);
+                    }
                     if entry["action"].as_str() == Some("deleted") {
                         continue;
                     }
