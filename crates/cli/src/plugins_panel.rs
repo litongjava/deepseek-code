@@ -129,6 +129,7 @@ pub(crate) struct ToolRow {
 #[derive(Default)]
 pub(crate) struct Model {
     skipped_sessions: usize,
+    usage_deferred: bool,
     pub skills: Vec<SkillRow>,
     pub plugins: Vec<PluginRow>,
     pub mcp: Vec<McpRow>,
@@ -139,14 +140,16 @@ pub(crate) struct Model {
 ///
 /// Opening `/tools` on `Built-in` loads only `tool_rows`, keeping the first
 /// screen free of skill discovery, MCP startup, and session-shard DB scans.
-/// Switching tabs loads each tab on demand and reuses a single combined DB
-/// usage scan across tabs and toggles.
+/// Opening `/skills`, `/plugins`, or `/tools`'s `Skills` / `Mcp` / `Plugin`
+/// tabs also skips the session-shard DB scan until `Stats` or details is opened.
 #[derive(Default)]
 pub(crate) struct PanelCache {
     pub(crate) model: Model,
     tools_loaded: bool,
     skills_loaded: bool,
+    skills_usage_applied: bool,
     plugins_loaded: bool,
+    plugins_usage_applied: bool,
     mcp_loaded: bool,
     mcp_usage_applied: bool,
     usage: Option<deepseek_code_core::db::session_store::PanelUsage>,
@@ -171,7 +174,12 @@ impl PanelCache {
         Ok(())
     }
 
-    pub(crate) fn load_skills(&mut self, paths: &RuntimePaths, session: &Session) -> Result<()> {
+    pub(crate) fn load_skills(
+        &mut self,
+        paths: &RuntimePaths,
+        session: &Session,
+        with_usage: bool,
+    ) -> Result<()> {
         let context = crate::services::context(paths)?;
         deepseek_code_core::skills::SkillsManager::with_path(paths.data_dir.join("skills"))
             .ensure_installed()?;
@@ -190,7 +198,10 @@ impl PanelCache {
         let bundled = deepseek_code_core::skills::discovery::bundled_dir(&paths.data_dir);
         let installed =
             deepseek_code_core::skills::discovery::installed_bundled_skills(&paths.data_dir);
-        let usages = self.ensure_usage(session)?;
+        if with_usage {
+            self.ensure_usage(session)?;
+        }
+        let usages = self.usage.as_ref().map(|u| &u.skills);
         let mut names: BTreeSet<String> = commands.keys().cloned().collect();
         names.extend(installed.keys().cloned());
         names.extend(states.keys().cloned());
@@ -223,7 +234,10 @@ impl PanelCache {
                     source: source_label(&name, path, &session.workspace, &paths.data_dir),
                     state,
                     listing_tokens,
-                    usage: usages.skills.get(&name).cloned().unwrap_or_default(),
+                    usage: usages
+                        .and_then(|map| map.get(&name))
+                        .cloned()
+                        .unwrap_or_default(),
                     name,
                 }
             })
@@ -231,6 +245,23 @@ impl PanelCache {
         skills.sort_by(|a, b| skill_order(a, b));
         self.model.skills = skills;
         self.skills_loaded = true;
+        self.skills_usage_applied = self.usage.is_some();
+        self.model.usage_deferred = self.usage.is_none();
+        Ok(())
+    }
+
+    fn ensure_skills_usage(&mut self, session: &Session) -> Result<()> {
+        if self.skills_usage_applied {
+            return Ok(());
+        }
+        self.ensure_usage(session)?;
+        if let Some(usage) = &self.usage {
+            for row in &mut self.model.skills {
+                row.usage = usage.skills.get(&row.name).cloned().unwrap_or_default();
+            }
+        }
+        self.skills_usage_applied = true;
+        self.model.usage_deferred = false;
         Ok(())
     }
 
@@ -239,9 +270,12 @@ impl PanelCache {
         paths: &RuntimePaths,
         session: &Session,
         scope: Scope,
+        with_usage: bool,
     ) -> Result<()> {
         if !self.skills_loaded {
-            self.load_skills(paths, session)?;
+            self.load_skills(paths, session, with_usage)?;
+        } else if with_usage && !self.skills_usage_applied {
+            self.ensure_skills_usage(session)?;
         }
         let context = crate::services::context(paths)?;
         let packages = if session.uses_worker() && scope == Scope::Plugins {
@@ -274,6 +308,29 @@ impl PanelCache {
         plugins.sort_by(|a, b| a.id.cmp(&b.id));
         self.model.plugins = plugins;
         self.plugins_loaded = true;
+        self.plugins_usage_applied = self.usage.is_some();
+        self.model.usage_deferred = self.usage.is_none();
+        Ok(())
+    }
+
+    fn ensure_plugins_usage(&mut self, session: &Session) -> Result<()> {
+        if self.plugins_usage_applied {
+            return Ok(());
+        }
+        self.ensure_skills_usage(session)?;
+        for plugin in &mut self.model.plugins {
+            let owned: Vec<&SkillRow> = self
+                .model
+                .skills
+                .iter()
+                .filter(|skill| skill.source == plugin.id)
+                .collect();
+            plugin.skills = owned.len();
+            plugin.uses = owned.iter().map(|skill| skill.usage.uses).sum();
+            plugin.last_used = owned.iter().filter_map(|skill| skill.usage.last_used).max();
+        }
+        self.plugins_usage_applied = true;
+        self.model.usage_deferred = false;
         Ok(())
     }
 
@@ -384,8 +441,10 @@ impl PanelCache {
             (Scope::Tools, 1) => !self.skills_loaded,
             (Scope::Tools, 2) => !self.mcp_loaded,
             (Scope::Tools, 3) => !self.plugins_loaded,
-            (Scope::Skills, 0 | 2) => !self.skills_loaded,
-            (Scope::Plugins, 0 | 2) => !self.plugins_loaded,
+            (Scope::Skills, 0) => !self.skills_loaded,
+            (Scope::Skills, 2) => !self.skills_loaded || !self.skills_usage_applied,
+            (Scope::Plugins, 0) => !self.plugins_loaded,
+            (Scope::Plugins, 2) => !self.plugins_loaded || !self.plugins_usage_applied,
             _ => false,
         }
     }
@@ -399,16 +458,34 @@ impl PanelCache {
     ) -> Result<()> {
         match (scope, tab) {
             (Scope::Tools, 0) if !self.tools_loaded => self.load_tools(paths, session)?,
-            (Scope::Tools, 1) if !self.skills_loaded => self.load_skills(paths, session)?,
+            (Scope::Tools, 1) if !self.skills_loaded => {
+                self.load_skills(paths, session, false)?
+            }
             (Scope::Tools, 2) if !self.mcp_loaded => {
                 self.load_mcp(paths, session, false).await?
             }
             (Scope::Tools, 3) if !self.plugins_loaded => {
-                self.load_plugins(paths, session, scope).await?
+                self.load_plugins(paths, session, scope, false).await?
             }
-            (Scope::Skills, 0 | 2) if !self.skills_loaded => self.load_skills(paths, session)?,
-            (Scope::Plugins, 0 | 2) if !self.plugins_loaded => {
-                self.load_plugins(paths, session, scope).await?
+            (Scope::Skills, 0) if !self.skills_loaded => {
+                self.load_skills(paths, session, false)?
+            }
+            (Scope::Skills, 2) => {
+                if !self.skills_loaded {
+                    self.load_skills(paths, session, true)?;
+                } else if !self.skills_usage_applied {
+                    self.ensure_skills_usage(session)?;
+                }
+            }
+            (Scope::Plugins, 0) if !self.plugins_loaded => {
+                self.load_plugins(paths, session, scope, false).await?
+            }
+            (Scope::Plugins, 2) => {
+                if !self.plugins_loaded {
+                    self.load_plugins(paths, session, scope, true).await?;
+                } else if !self.plugins_usage_applied {
+                    self.ensure_plugins_usage(session)?;
+                }
             }
             _ => {}
         }
@@ -487,14 +564,14 @@ pub(crate) async fn load(
     let mut cache = PanelCache::default();
     match scope {
         Scope::Skills => {
-            cache.load_skills(paths, session)?;
+            cache.load_skills(paths, session, true)?;
         }
         Scope::Plugins => {
-            cache.load_plugins(paths, session, scope).await?;
+            cache.load_plugins(paths, session, scope, true).await?;
         }
         Scope::Tools => {
             cache.load_tools(paths, session)?;
-            cache.load_plugins(paths, session, scope).await?;
+            cache.load_plugins(paths, session, scope, true).await?;
             cache.load_mcp(paths, session, true).await?;
         }
     }
@@ -896,7 +973,7 @@ async fn set_mcp_state(
 }
 
 /// The muted line under a skill: state, source, listing cost and last use.
-fn skill_detail(skill: &SkillRow, now: DateTime<Utc>) -> String {
+fn skill_detail(skill: &SkillRow, now: DateTime<Utc>, usage_deferred: bool) -> String {
     let mut parts = Vec::new();
     // The default state stays implicit, so `user` there is the source.
     if skill.state != SkillState::User {
@@ -908,24 +985,30 @@ fn skill_detail(skill: &SkillRow, now: DateTime<Utc>) -> String {
     } else {
         parts.push("not listed".to_owned());
     }
-    parts.push(match skill.usage.last_used {
-        Some(_) => format!("used {}", skill_usage::relative_day(skill.usage.last_used, now)),
-        None => "never used".to_owned(),
-    });
+    if !usage_deferred || skill.usage.last_used.is_some() {
+        parts.push(match skill.usage.last_used {
+            Some(_) => format!("used {}", skill_usage::relative_day(skill.usage.last_used, now)),
+            None => "never used".to_owned(),
+        });
+    }
     parts.join(" \u{b7} ")
 }
 
-fn plugin_title(plugin: &PluginRow, now: DateTime<Utc>, stale: bool) -> String {
+fn plugin_title(plugin: &PluginRow, now: DateTime<Utc>, stale: bool, usage_deferred: bool) -> String {
     let skills = format!(
         "{} skill{}",
         plugin.skills,
         if plugin.skills == 1 { "" } else { "s" }
     );
-    let mut title = format!(
-        "\u{2714} {:<28} Plugin   {skills} \u{b7} {} uses",
-        plugin.id, plugin.uses
-    );
-    if stale {
+    let mut title = if usage_deferred {
+        format!("\u{2714} {:<28} Plugin   {skills}", plugin.id)
+    } else {
+        format!(
+            "\u{2714} {:<28} Plugin   {skills} \u{b7} {} uses",
+            plugin.id, plugin.uses
+        )
+    };
+    if stale && !usage_deferred {
         match plugin.last_used {
             Some(last) => title.push_str(&format!(
                 " \u{b7} not used in {} days",
@@ -996,19 +1079,21 @@ fn plugin_entries(model: &Model, show_disabled: bool, now: DateTime<Utc>) -> Vec
     let mut rows = Vec::new();
     let mut plugins: Vec<&PluginRow> = model.plugins.iter().filter(|plugin| plugin.enabled).collect();
     plugins.sort_by(|a, b| a.id.cmp(&b.id));
-    let (stale, recent): (Vec<&PluginRow>, Vec<&PluginRow>) = plugins
-        .into_iter()
-        .partition(|plugin| {
+    let (stale, recent): (Vec<&PluginRow>, Vec<&PluginRow>) = if model.usage_deferred {
+        (Vec::new(), plugins)
+    } else {
+        plugins.into_iter().partition(|plugin| {
             plugin
                 .last_used
                 .is_none_or(|last| now - last > chrono::Duration::days(14))
-        });
+        })
+    };
     if !stale.is_empty() {
         rows.push(header("Not used recently"));
         for plugin in stale {
             rows.push((
                 Entry {
-                    title: plugin_title(plugin, now, true),
+                    title: plugin_title(plugin, now, true, model.usage_deferred),
                     detail: String::new(),
                 },
                 Target::Plugin(plugin.id.clone()),
@@ -1020,7 +1105,7 @@ fn plugin_entries(model: &Model, show_disabled: bool, now: DateTime<Utc>) -> Vec
         for plugin in recent {
             rows.push((
                 Entry {
-                    title: plugin_title(plugin, now, false),
+                    title: plugin_title(plugin, now, false, model.usage_deferred),
                     detail: String::new(),
                 },
                 Target::Plugin(plugin.id.clone()),
@@ -1065,7 +1150,7 @@ fn skill_entries(model: &Model, show_disabled: bool, now: DateTime<Utc>) -> Vec<
                     title: format!(
                         "\u{2714} {:<28} Skill    {}",
                         display_name(&skill.name),
-                        skill_detail(skill, now)
+                        skill_detail(skill, now, model.usage_deferred)
                     ),
                     detail: String::new(),
                 },
@@ -1090,7 +1175,7 @@ fn skill_entries(model: &Model, show_disabled: bool, now: DateTime<Utc>) -> Vec<
                         title: format!(
                             "\u{25cb} {:<28} Skill    {}",
                             display_name(&skill.name),
-                            skill_detail(skill, now)
+                            skill_detail(skill, now, model.usage_deferred)
                         ),
                         detail: String::new(),
                     },
@@ -1717,9 +1802,13 @@ pub(crate) async fn run(
                             states::set(&paths.data_dir, &name, next)?;
                         }
                         changed = true;
-                        cache.load_skills(paths, session)?;
+                        let with_usage = cache.skills_usage_applied;
+                        cache.load_skills(paths, session, with_usage)?;
                         if cache.plugins_loaded {
-                            cache.load_plugins(paths, session, scope).await?;
+                            let plugin_usage = cache.plugins_usage_applied;
+                            cache
+                                .load_plugins(paths, session, scope, plugin_usage)
+                                .await?;
                         }
                     }
                     None => {
@@ -1735,9 +1824,13 @@ pub(crate) async fn run(
                                 states::set(&paths.data_dir, &name, state)?;
                             }
                             changed = true;
-                            cache.load_skills(paths, session)?;
+                            let with_usage = cache.skills_usage_applied;
+                            cache.load_skills(paths, session, with_usage)?;
                             if cache.plugins_loaded {
-                                cache.load_plugins(paths, session, scope).await?;
+                                let plugin_usage = cache.plugins_usage_applied;
+                                cache
+                                    .load_plugins(paths, session, scope, plugin_usage)
+                                    .await?;
                             }
                         }
                         frame.reflow();
@@ -1747,6 +1840,7 @@ pub(crate) async fn run(
             }
             Target::Plugin(id) => {
                 if key.is_none() {
+                    cache.ensure_plugins_usage(session)?;
                     if let Some(plugin) = cache.model.plugins.iter().find(|plugin| plugin.id == id)
                     {
                         plugin_details(plugin, Utc::now())?;
@@ -1768,8 +1862,12 @@ pub(crate) async fn run(
                     })
                     .await?;
                 changed = true;
-                cache.load_skills(paths, session)?;
-                cache.load_plugins(paths, session, scope).await?;
+                let with_usage = cache.skills_usage_applied;
+                cache.load_skills(paths, session, with_usage)?;
+                let plugin_usage = cache.plugins_usage_applied;
+                cache
+                    .load_plugins(paths, session, scope, plugin_usage)
+                    .await?;
                 // Enabling/disabling a plugin can add or remove plugin MCP servers.
                 cache.mcp_loaded = false;
             }
@@ -1896,6 +1994,7 @@ mod tests {
         let five_days = now - chrono::Duration::days(5);
         let model = Model {
             skipped_sessions: 0,
+            usage_deferred: false,
             skills: vec![
                 skill("a", "user", SkillState::User, 50, Usage::default()),
                 skill(
@@ -2094,6 +2193,7 @@ mod tests {
         };
         let model = Model {
             skipped_sessions: 0,
+            usage_deferred: false,
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp: Vec::new(),
@@ -2174,6 +2274,7 @@ mod tests {
         let five_days = now - chrono::Duration::days(5);
         Model {
             skipped_sessions: 0,
+            usage_deferred: false,
             skills: vec![
                 skill("dcl", "user", SkillState::User, 39, Usage::default()),
                 skill("pdf", "user", SkillState::UserOnly, 0, Usage::default()),
@@ -2357,6 +2458,7 @@ mod tests {
         let long = "x".repeat(50);
         let model = Model {
             skipped_sessions: 0,
+            usage_deferred: false,
             skills: vec![
                 skill(full, "synced", SkillState::User, 20, Usage::default()),
                 skill(&long, "user", SkillState::User, 30, Usage::default()),
@@ -2411,6 +2513,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap();
         let model = Model {
             skipped_sessions: 0,
+            usage_deferred: false,
             skills: vec![
                 skill("bundled:skill-creator", "bundled", SkillState::User, 10, Usage::default()),
                 skill("build", "cli", SkillState::User, 10, Usage::default()),
@@ -2537,7 +2640,16 @@ mod tests {
         assert!(!cache.model.tools.is_empty());
         assert!(!session.mcp_initialized());
 
-        // 2. Mcp tab (tab 2): reads config without starting MCP servers or
+        // 2. Skills tab (tab 1) and Plugin tab (tab 3) load without scanning
+        // historical session DB shards.
+        cache.ensure_tab(Scope::Tools, 1, &paths, &session).await.unwrap();
+        assert!(cache.skills_loaded);
+        assert!(cache.usage.is_none(), "Skills list should defer DB usage scan");
+        cache.ensure_tab(Scope::Tools, 3, &paths, &session).await.unwrap();
+        assert!(cache.plugins_loaded);
+        assert!(cache.usage.is_none(), "Plugin list should defer DB usage scan");
+
+        // 3. Mcp tab (tab 2): reads config without starting MCP servers or
         // scanning the session DB yet.
         cache.ensure_tab(Scope::Tools, 2, &paths, &session).await.unwrap();
         assert!(cache.mcp_loaded);
@@ -2552,7 +2664,7 @@ mod tests {
         assert!(row.enabled);
         assert!(row.last_used.is_none());
 
-        // 3. Opening MCP Details triggers the single combined usage scan and
+        // 4. Opening MCP Details triggers the single combined usage scan and
         // backfills last_used.
         cache.ensure_mcp_details_usage(&session).unwrap();
         assert!(cache.usage.is_some());
@@ -2564,9 +2676,10 @@ mod tests {
             .unwrap();
         assert!(row.last_used.is_some());
 
-        // 4. Switching to Skills tab (tab 1) reuses the cached combined usage.
-        cache.ensure_tab(Scope::Tools, 1, &paths, &session).await.unwrap();
-        assert!(cache.skills_loaded);
+        // 5. Opening Skills Stats tab reuses the cached combined usage and
+        // backfills skill usage counts.
+        cache.ensure_tab(Scope::Skills, 2, &paths, &session).await.unwrap();
+        assert!(cache.skills_usage_applied);
         assert!(cache.usage.as_ref().unwrap().skills.contains_key("demo"));
     }
 
