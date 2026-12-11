@@ -108,7 +108,8 @@ pub struct ToolLoading {
 }
 
 /// Per-session default edit tool profile locked at session creation time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EditToolProfile {
     /// Pre-existing sessions created before profiles existed: keep historical
     /// defaults (Edit/Write resident, ApplyPatch on-demand).

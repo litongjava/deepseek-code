@@ -293,11 +293,19 @@ impl ToolLoopExecutor {
             .map_err(|error| anyhow!("Invalid approved tool input: {error}"))?;
         let paths_to_validate: Vec<&str> = if tool == "Read" {
             crate::tools::read::requested_paths(input)
+        } else if matches!(tool, "Grep" | "Glob") {
+            input["searches"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(input))
+                .iter()
+                .filter_map(|entry| entry["path"].as_str())
+                .collect()
         } else {
             let path_keys: &[&str] = match tool {
                 "Write" | "Edit" | "MultiEdit" => &["file_path"],
                 "NotebookEdit" => &["notebook_path", "path"],
-                "ListDir" | "Grep" | "Glob" => &["path"],
+                "ListDir" => &["path"],
                 "Bash" | "Shell" => &["cwd"],
                 "LSP" | "lsp" => &["filePath", "path"],
                 "worktree" | "EnterWorktree" => &["path", "name"],
@@ -392,6 +400,20 @@ impl ToolLoopExecutor {
                 .request_toolscript_approval(bridge, tool, input, id, hook_asks)
                 .await;
         }
+        // All approval hosts receive the same concrete destination. The GitHub
+        // tool checks this summary again before a push, even if gh changed hosts.
+        let push_input;
+        let input =
+            if tool == "GitHub" && input["operation"] == "pr_create" && input["push"] == true {
+                push_input = Box::pin(crate::tools::github::push_approval_input(
+                    &self.workspace_cwd,
+                    input,
+                ))
+                .await?;
+                &push_input
+            } else {
+                input
+            };
         let reviewed_policy = self
             .permission_manager
             .as_ref()
@@ -746,7 +768,9 @@ impl ToolLoopExecutor {
         {
             CallStep::Finished(result) => result,
             CallStep::Builtin(actual, approved) => {
-                self.run_prepared_builtin(tool, &actual, id, approved).await
+                self.run_prepared_builtin(tool, &actual, id, approved)
+                    .await
+                    .0
             }
         }
     }
@@ -759,7 +783,7 @@ impl ToolLoopExecutor {
         id: &str,
         message: &str,
     ) -> CallStep {
-        self.prepare_after_confirmation_with(tool, input, id, id, message)
+        self.prepare_after_confirmation_with(tool, input, id, id, message, &mut None)
             .await
     }
 
@@ -770,6 +794,7 @@ impl ToolLoopExecutor {
         id: &str,
         provider_id: &str,
         message: &str,
+        body_start: &mut Option<std::time::Instant>,
     ) -> CallStep {
         let actual = match self.request_tool_approval_with(tool, input, id).await {
             Ok(actual) => actual,
@@ -787,7 +812,8 @@ impl ToolLoopExecutor {
             id: id.into(),
             pre_tool_hook: false,
         });
-        let result = Box::pin(self.execute_tool_call_inner(tool, &actual, id, provider_id)).await;
+        let result =
+            Box::pin(self.dispatch_tool_call(tool, &actual, id, provider_id, body_start)).await;
         self.approved_call = None;
         result
     }

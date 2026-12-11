@@ -51,22 +51,36 @@ static OFF_REFUSED: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 pub(super) fn is_http_fetch_input(input: &Value) -> bool {
-    input["url"]
-        .as_str()
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .is_some_and(|url| url.scheme() == "http")
+    let http = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|s| reqwest::Url::parse(s).ok())
+            .is_some_and(|url| url.scheme() == "http")
+    };
+    http(&input["url"])
+        || input["urls"]
+            .as_array()
+            .is_some_and(|urls| urls.iter().any(http))
 }
 
 pub(super) async fn fetch_web_page(
     input: Value,
     proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
     approved: Option<(&str, bool)>,
 ) -> Result<Value> {
     match approved {
         Some((scope, exact)) => {
             crate::tools::execute_approved_http_fetch_async(input, proxy, scope, exact).await
         }
-        None => crate::tools::execute_web_fetch_async(input, proxy).await,
+        None => {
+            crate::tools::execute_web_fetch_async_with_settings(
+                input, proxy, settings, data_root, event_tx,
+            )
+            .await
+        }
     }
 }
 
@@ -78,13 +92,18 @@ pub(super) async fn web_fetch_with_prompt(
     mut input: Value,
     provider: &ResolvedProvider,
     proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
     approved: Option<(&str, bool)>,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     let prompt = input["prompt"].as_str().unwrap_or_default().to_owned();
     input["max_chars"] = json!(50_000);
-    let page = fetch_web_page(input, proxy, approved).await?;
-    let mut result = deliver_web_page(&page, &prompt, provider, options).await?;
+    let page = fetch_web_page(input, proxy, settings, data_root, event_tx, approved).await?;
+    let mut result =
+        deliver_web_page(&page, &prompt, provider, options, answer_short_pages).await?;
     for key in ["transport", "warning"] {
         if let Some(value) = page.get(key) {
             result[key] = value.clone();
@@ -98,6 +117,7 @@ async fn deliver_web_page(
     prompt: &str,
     provider: &ResolvedProvider,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     // A redirect result carries no page body; let the model follow it.
     if page["redirect_url"].is_string() {
@@ -129,7 +149,9 @@ async fn deliver_web_page(
         }
         return Ok(result);
     }
-    if content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS {
+    if content.is_empty()
+        || (!answer_short_pages && content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS)
+    {
         let mut result = json!({
             "url": page["url"],
             "title": page["title"],
@@ -249,6 +271,16 @@ pub(super) fn configured_web_fetch_proxy(path: Option<&std::path::Path>) -> Opti
     config.web_fetch.normalized_proxy().map(str::to_owned)
 }
 
+/// The configured WebFetch settings from `<DATA_DIR>/config/settings.json`,
+/// re-read on every call so `/config` toggles take effect immediately.
+pub(super) fn configured_web_fetch_settings(
+    path: Option<&std::path::Path>,
+) -> crate::config::WebFetchSettings {
+    path.and_then(crate::data_layout::data_root_of)
+        .and_then(|root| crate::config::web_fetch::load_settings(root).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod web_fetch_with_prompt_tests {
     use super::*;
@@ -312,12 +344,17 @@ mod web_fetch_with_prompt_tests {
         proxy: Option<&str>,
     ) -> Result<Value> {
         let input = json!({"url": url, "prompt": "What is on the page?"});
+        let settings = crate::config::WebFetchSettings::default();
         let future = web_fetch_with_prompt(
             input.clone(),
             provider,
             proxy,
+            &settings,
+            None,
+            None,
             url.starts_with("http://").then_some((url, true)),
             crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
         );
         crate::tools::path_scope::approved_auto_call("WebFetch", &input, ".", true, future).await
     }
@@ -520,6 +557,7 @@ mod web_fetch_with_prompt_tests {
             "summarize",
             &provider,
             crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
         )
         .await
         .unwrap();

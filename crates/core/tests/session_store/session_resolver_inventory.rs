@@ -14,7 +14,12 @@ fn logical_session_resolvers_have_reviewed_call_sites() {
     let functions = Regex::new(r"\bfn\s+(\w+)").unwrap();
     let calls = Regex::new(r"\b(?:select_session|open_session|open_current_session|authorize_owned_attachment|authorize_attachment|authorize_job|worker_pair|owned_jobs|executing_in|router_pass|child_owner|recorded_child_jobs|job_execution_session|role\s*::\s*load|list)\s*\(").unwrap();
     let mut found = BTreeMap::new();
-    for directory in ["crates/core/src", "crates/cli/src", "src-tauri/src"] {
+    for directory in [
+        "crates/core/src",
+        "crates/cli/src",
+        "crates/server/src",
+        "src-tauri/src",
+    ] {
         for entry in WalkDir::new(root.join(directory)) {
             let entry = entry.unwrap();
             let path = entry.path();

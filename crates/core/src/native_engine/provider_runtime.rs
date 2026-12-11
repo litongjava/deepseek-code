@@ -994,7 +994,7 @@ pub(super) async fn stream_body(
     super::stream_retry::attempts_with_budget(
         identity,
         opened,
-        move |response| provider_decoder(api.clone(), response),
+        move |response, idle| provider_decoder(api.clone(), response, idle),
         budget,
     )
     .await
@@ -1002,8 +1002,11 @@ pub(super) async fn stream_body(
 
 /// Decode one Chat Completions response. Kept as a named entry for tests and
 /// callers that specifically exercise Chat Completions framing.
-pub(super) fn chat_decoder(response: reqwest::Response) -> super::stream_retry::DecodedStream {
-    provider_decoder("openai-completions".to_owned(), response)
+pub(super) fn chat_decoder(
+    response: reqwest::Response,
+    idle: super::stream_retry::BodyIdle,
+) -> super::stream_retry::DecodedStream {
+    provider_decoder("openai-completions".to_owned(), response, idle)
 }
 
 /// Decode one built-in provider response stream. Parser state is rebuilt for
@@ -1013,9 +1016,11 @@ pub(super) fn chat_decoder(response: reqwest::Response) -> super::stream_retry::
 fn provider_decoder(
     api: String,
     response: reqwest::Response,
+    idle: super::stream_retry::BodyIdle,
 ) -> super::stream_retry::DecodedStream {
     Box::pin(async_stream::try_stream! {
-        let mut bytes = response.bytes_stream();
+        let bytes = idle.bytes(response);
+        futures::pin_mut!(bytes);
         let mut pending = Vec::new();
         let mut state = events::State::default();
         // Closed as soon as a second attempt could duplicate received data.
@@ -1031,14 +1036,14 @@ fn provider_decoder(
                     let has_partial = if api == "bedrock-converse-stream" {
                         !pending.is_empty()
                     } else {
-                        !pending.iter().all(u8::is_ascii_whitespace)
+                        super::stream_retry::partial_sse_data(&pending)
                     };
                     let failure = if barrier || has_partial {
                         anyhow::Error::new(super::stream_retry::NoReplay::with_terminal_marker(
                             error, terminal,
                         ))
                     } else {
-                        anyhow::Error::new(error)
+                        error
                     };
                     Err::<bytes::Bytes, _>(failure)?
                 }

@@ -132,25 +132,14 @@ pub fn bundled_default_state(name: &str) -> SkillState {
 
 /// Whether a `codegraph` executable is on `PATH`.
 pub fn codegraph_installed() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|directory| {
-        codegraph_names()
-            .iter()
-            .any(|name| executable(&directory.join(name)))
-    })
+    program_on_path("codegraph", std::env::var_os("PATH").as_deref())
 }
 
-fn codegraph_names() -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        &["codegraph", "codegraph.exe", "codegraph.cmd", "codegraph.bat"]
-    }
-    #[cfg(not(windows))]
-    {
-        &["codegraph"]
-    }
+pub(crate) fn program_on_path(name: &str, paths: Option<&std::ffi::OsStr>) -> bool {
+    paths.is_some_and(|paths| std::env::split_paths(paths).any(|dir| {
+        let path = dir.join(name);
+        executable(&path) || (cfg!(windows) && ["exe", "cmd", "bat", "com"].iter().any(|ext| executable(&path.with_extension(ext))))
+    }))
 }
 
 fn executable(path: &Path) -> bool {

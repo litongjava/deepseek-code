@@ -1,4 +1,6 @@
 //! File memories through actual CLI requests and tools, both supported protocols.
+#[path = "removed_workspace.rs"]
+mod removed_workspace;
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 use axum::{extract::State, routing::post, Json, Router};
@@ -357,7 +359,7 @@ async fn scenario(protocol: &'static str, plan: bool) {
             assert!(!first.contains("project-layout-marker"));
             let global = first.find("<global_memory>").unwrap();
             let index = first.find("<project_memory>").unwrap();
-            let date = first.find("Today's date is").unwrap();
+            let date = first.find("The current date and time is").unwrap();
             assert!(global < index && index < date);
             assert!(first[global..index].contains("global-index-row"));
             assert!(first[index..date].contains(PROJECT_ROW));
@@ -492,9 +494,15 @@ async fn gpt_updates_empty_profile_with_apply_patch() {
     let requests = mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0]["model"], MODEL);
-    assert!(requests[0]["messages"]
-        .to_string()
-        .contains("with ApplyPatch, use a single Update File"));
+    for request in requests.iter() {
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("ApplyPatch (Add File)") && system.contains("ApplyPatch (Update File)")
+        );
+        let words = system.split(|c: char| !c.is_alphanumeric());
+        assert!(!words.clone().any(|w| matches!(w, "Edit" | "Write")));
+        assert!(system.contains("Update the supplied path in a single-file operation"));
+    }
     let names: Vec<_> = requests[0]["tools"]
         .as_array()
         .unwrap()

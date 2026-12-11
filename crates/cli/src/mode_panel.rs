@@ -223,7 +223,7 @@ impl Checklist {
                     }
                 }
             }
-            KeyCode::Char('a') if control => {
+            KeyCode::Char('a' | 'A') if control => {
                 self.all = false;
                 let keys = visible.iter().map(|choice| choice.key.clone());
                 if visible
@@ -237,7 +237,7 @@ impl Checklist {
                     self.selected.extend(keys);
                 }
             }
-            KeyCode::Char('r') if control => self.inherit(choices),
+            KeyCode::Char('r' | 'R') if control => self.inherit(choices),
             KeyCode::Backspace => {
                 self.filter.pop();
                 self.cursor = 0;
@@ -1075,7 +1075,7 @@ fn handle_overview_key(
         KeyCode::Down => {
             state.selected = (selected + 1).min(items_len.saturating_sub(1));
         }
-        KeyCode::Char('n') if control => {
+        KeyCode::Char('n' | 'N') if control => {
             state.view = View::Editor(EditorState::for_new(&state.catalog));
         }
         KeyCode::Enter => {
@@ -1117,7 +1117,7 @@ fn handle_overview_key(
                 state.view = View::Editor(EditorState::for_edit(&mode, &state.catalog));
             }
         }
-        KeyCode::Char('e') if control => {
+        KeyCode::Char('e' | 'E') if control => {
             let selected_mode = {
                 let items = state.overview_items();
                 match items.get(selected) {
@@ -1148,7 +1148,7 @@ fn handle_overview_key(
                 }
             }
         }
-        KeyCode::Char('d') if control => {
+        KeyCode::Char('d' | 'D') if control => {
             let selected_mode = {
                 let items = state.overview_items();
                 match items.get(selected) {
@@ -1186,16 +1186,37 @@ fn handle_editor_key(
     code: KeyCode,
     control: bool,
 ) -> Action {
-    if control && matches!(code, KeyCode::Char('s')) {
+    if control && matches!(code, KeyCode::Char('s' | 'S')) {
         save_editor(paths, state, false);
         return Action::Continue;
     }
-    if control && matches!(code, KeyCode::Char('u')) {
+    if control && matches!(code, KeyCode::Char('u' | 'U')) {
         save_editor(paths, state, true);
         return Action::Continue;
     }
     if code == KeyCode::Esc {
+        let discarded = if let View::Editor(editor) = &state.view {
+            let draft = editor.to_mode_config();
+            if editor.is_new {
+                !draft.name.is_empty()
+                    || !draft.description.is_empty()
+                    || !editor.mcp.selected.is_empty()
+                    || !editor.skills.selected.is_empty()
+            } else {
+                editor
+                    .original_id
+                    .as_deref()
+                    .and_then(|id| state.store.get(id))
+                    .is_some_and(|saved| saved != &draft)
+            }
+        } else {
+            false
+        };
         state.view = View::Overview;
+        if discarded {
+            state.notice =
+                Some("Discarded unsaved changes (press Ctrl+S to save or Ctrl+U to save & use).".into());
+        }
         return Action::Continue;
     }
 
@@ -1635,5 +1656,52 @@ mod tests {
         handle_key(&paths, &mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
         let (lines, _, _) = render(&state, 60, 20);
         assert!(lines.iter().any(|(l, _)| l.contains("Name")));
+    }
+
+    #[test]
+    fn esc_after_unsaved_toggle_warns_and_uppercase_ctrl_s_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let workspace = dir.path().join("proj");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut state = PanelState::new(
+            workspace.clone(),
+            modes::load(&paths.data_dir),
+            test_catalog(),
+        );
+
+        // Edit Code mode, tab to Skills, toggle "docx" on, then press Esc without saving.
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Down, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Char(' '), KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(matches!(state.view, View::Overview));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Discarded unsaved changes")),
+            "Esc should warn when discarding unsaved mode edits: {:?}",
+            state.notice
+        );
+        assert_eq!(modes::load(&paths.data_dir).get("code").unwrap().skills, ResourceFilter::All);
+
+        // Edit again, toggle "docx", and save with uppercase Ctrl+S (CapsLock).
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Down, KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Char(' '), KeyModifiers::NONE);
+        handle_key(&paths, &mut state, KeyCode::Char('S'), KeyModifiers::CONTROL);
+
+        assert!(matches!(state.view, View::Overview));
+        assert_eq!(
+            modes::load(&paths.data_dir).get("code").unwrap().skills,
+            ResourceFilter::selected(["deep-research".into(), "docx".into()])
+        );
     }
 }

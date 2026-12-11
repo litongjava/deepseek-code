@@ -8,7 +8,8 @@ interface TaskListProps {
   tasks: TaskInfo[];
   onEdit: (task: TaskInfo) => void;
   onDelete: (id: string) => void;
-  onExecute: (id: string) => void;
+  onExecute: (task: TaskInfo) => void;
+  onHistory: (task: TaskInfo) => void;
   onToggle: (id: string, enabled: boolean) => void;
   onAdd: () => void;
 }
@@ -18,6 +19,7 @@ export default function TaskList({
   onEdit,
   onDelete,
   onExecute,
+  onHistory,
   onToggle,
   onAdd,
 }: TaskListProps) {
@@ -63,7 +65,8 @@ export default function TaskList({
               onToggle={onToggle}
               onEdit={() => onEdit(task)}
               onDelete={() => onDelete(task.id)}
-              onExecute={() => onExecute(task.id)}
+              onExecute={() => onExecute(task)}
+              onHistory={() => onHistory(task)}
             />
           ))
         )}

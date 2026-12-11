@@ -148,6 +148,7 @@ fn setting_description(key: &str) -> &'static str {
         }
         "idle-compaction" => "compact a long conversation before its prompt cache expires",
         "shell" => "tool and terminal shell (git-bash, brush, pwsh, wsl)",
+        "fetch-playwright" => "on retries failed WebFetch with local headless Chrome via Playwright",
         "sandbox" => "what commands may change: read-only, workspace-write, danger-full-access",
         _ => "",
     }
@@ -252,6 +253,15 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("tui", "Terminal renderer", display.tui.clone()),
         ("search", "Web search", crate::interactive_config::search_status(&saved.deepseek_search)),
         ("fetch-proxy", "Web fetch proxy", crate::interactive_config::fetch_proxy_status(&saved.web_fetch)),
+        (
+            "fetch-playwright",
+            "Web fetch Playwright",
+            on_off(
+                deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                    .map(|s| s.effective_playwright_fallback())
+                    .unwrap_or(true),
+            ),
+        ),
         ("shell", "Shell", crate::interactive_config::shell_status(&paths.data_dir)),
         ("statusline", "Status line", "configure \u{203a}".into()),
         (
@@ -312,7 +322,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         "compact-reminder" => &["default", "30%", "40%", "50%", "60%", "70%", "80%", "90%"],
         "compact-min" => &["default", "5%", "10%", "20%", "30%", "40%", "50%"],
         key if key.starts_with("memory.") => &["on", "off"],
-        "experience" | "knowledge" | "idle-compaction" => &["on", "off"],
+        "experience" | "knowledge" | "idle-compaction" | "fetch-playwright" => &["on", "off"],
         "theme" => &["dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"],
         "color-scheme" => &["default", "e-ink"],
         "tool-display" => &["default", "compact"],
@@ -391,6 +401,12 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
                     &crate::services::context(paths)?,
                     choices[choice] == "on",
                 ),
+                "fetch-playwright" => {
+                    deepseek_code_core::config::web_fetch::set_playwright_fallback(
+                        &paths.data_dir,
+                        choices[choice] == "on",
+                    )
+                }
                 "effort" | "autocompact" | "compact-reminder" | "compact-min" => crate::session_commands::handle(&format!("/{key}"), choices[choice], paths, session).await.map(|_| ()),
                 _ => crate::display_commands::handle(&format!("/{key}"), choices[choice], paths, session).await.map(|_| ()),
             },

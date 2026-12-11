@@ -54,6 +54,44 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             continue;
         }
         let launch = &body[constructor.end()..];
+        if file == "cua_commands.rs" && name == "install_macos_helper" {
+            // current_exe is copied, not launched. Check every executable,
+            // including any added after the first launchctl invocation.
+            for hit in constructors.find_iter(body) {
+                if ![r#""/bin/launchctl")"#, r#""/usr/bin/codesign")"#]
+                    .iter()
+                    .any(|path| body[hit.end()..].starts_with(path))
+                {
+                    hits.push(hit.as_str());
+                }
+            }
+            continue;
+        }
+        if file == "im_commands.rs" && matches!(name, "restart_daemon" | "relaunch_im_run") {
+            // These two launchers pass only the IM subcommand and option/value
+            // pairs. A missing, replaced, or extra positional tail needs review.
+            let argv = [
+                r#".arg("--data-dir")"#,
+                ".arg(&paths.data_dir)",
+                r#".args(["im", "run"])"#,
+                r#".arg("--workspace")"#,
+                ".arg(ws)",
+                r#".arg("--model")"#,
+                ".arg(model)",
+            ];
+            let args: Vec<_> = calls.find_iter(launch).collect();
+            if constructors.find_iter(body).count() != 1
+                || !launch.starts_with("exe)")
+                || args.len() != argv.len()
+                || !args
+                    .iter()
+                    .zip(argv)
+                    .all(|(m, arg)| launch[m.start()..].starts_with(arg))
+            {
+                hits.push(name);
+            }
+            continue;
+        }
         // Functions with an injected executable receive it from a current_exe
         // lookup elsewhere. Only their reviewed option lists may precede the
         // origin builder. Validate argument expressions independently of prompt spelling.
@@ -129,6 +167,8 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             // ssh starts it to read a password; it runs no prompt.
             | ("ssh.rs", "askpass_program")
             | ("dc-server.rs", "default_web_dir")
+            | ("cua_commands.rs", "install_macos_helper")
+            | ("im_commands.rs", "restart_daemon" | "relaunch_im_run")
             // Internal brush roles run shell commands and bundled utilities.
             | ("mod.rs", "tool_bash_async")
             | ("brush_shell.rs", "execute")
@@ -214,11 +254,34 @@ fn dcl_prompt_launches_require_the_origin_builder() {
     );
     assert_ne!(mutated, headless);
     assert!(!bypasses("headless.rs", &mutated).is_empty());
+    for (file, source, from, to) in [
+        (
+            "im_commands.rs",
+            include_str!("../../../cli/src/im_commands.rs"),
+            r#"cmd.args(["im", "run"]);"#,
+            r#"cmd.args(["im", "run"]).arg(task);"#,
+        ),
+        (
+            "cua_commands.rs",
+            include_str!("../../../cli/src/cua_commands.rs"),
+            r#"Command::new("/usr/bin/codesign")"#,
+            "Command::new(current_exe)",
+        ),
+    ] {
+        let mutated = source.replace(from, to);
+        assert_ne!(source, mutated);
+        assert!(!bypasses(file, &mutated).is_empty());
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let test_modules = Regex::new(r"(?ms)^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}").unwrap();
     let symbols = Regex::new(r"\bfn\s+(\w+)\s*[<(]|\b(current_exe)\s*\(").unwrap();
     let mut violations = Vec::new();
-    for tree in ["crates/core/src", "crates/cli/src", "src-tauri/src"] {
+    for tree in [
+        "crates/core/src",
+        "crates/cli/src",
+        "crates/server/src",
+        "src-tauri/src",
+    ] {
         let source_root = root.join(tree);
         let mut visited = 0;
         for entry in walkdir::WalkDir::new(&source_root) {

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+pub(crate) mod file_editing;
 pub(crate) mod knowledge;
 
 const SELF_HOSTED_IDENTITY_BLOCK: &str = r#"<identity>
@@ -41,7 +42,6 @@ const SCOPE_GUIDANCE: [&str; 5] = [
     include_str!("session-memory.md"),
     include_str!("profile-memory.md"),
 ];
-const CODE_BEHAVIOR: &str = include_str!("code.md");
 const SUBAGENT_GUIDANCE: &str = include_str!("subagent.md");
 
 pub mod code;
@@ -108,9 +108,10 @@ pub fn default_system_prompt(_profile: PromptProfile, name: &str) -> String {
 pub const STANDALONE_FRONTEND: &str = "# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
 
 const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
+- When several tool calls do not depend on each other's results (reads, searches, status checks, independent tests), send them together as parallel tool calls in one response; make separate requests only when a call needs an earlier result.
 - Combine sequential shell steps into ONE `Bash` call using `&&` (dependent steps), `;` with `echo '---'` (independent checks), `for` loops, or a self-contained multi-line script (~5–15 lines) when a workflow has variables, predictable fallbacks (missing dir, locked target), and final verification—instead of serial single-command turns. For repetitive short checks or CLI/UI verifications (e.g. `adb`/`dsb`/`curl`/inspect runs), batch multiple assertions or state queries into one script or single JSON-returning evaluation rather than dozens of 1-command turns. Use `set -euo pipefail` in Bash (or check `$LASTEXITCODE` and `try/catch` in PowerShell), and keep unrelated or high-risk irreversible actions separate.
   {example}
-- Keep `Read`/`Grep`/`Glob` for reading and searching source files; read multiple related files in one `Read` call with `files` (e.g. `Read({"files":[{"file_path":"src/a.ts"},{"file_path":"src/b.ts","offset":1,"limit":120}]})`) or batch calls in parallel in one turn. When chaining file search/read directly with shell commands or pipes, use `dc-glob`, `dc-grep`, and `dc-read`—the shell CLI equivalents of the built-in `Glob`, `Grep`, and `Read` tools (same `.gitignore`, mtime sort, and line numbers; e.g. `dc-grep "HeaderBar" src --glob "*.vue" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use native `Read` for images)—instead of raw `cat`/`sed`/`head`/`tail`/`grep`/`find`.
+- Keep `Read`/`Grep`/`Glob` for reading and searching source files; read multiple related files in one `Read` call with `files` (e.g. `Read({"files":[{"file_path":"src/a.ts"},{"file_path":"src/b.ts","offset":1,"limit":120}]})`), put independent searches in one `Grep` or `Glob` call with `searches`, or batch calls in parallel in one turn. Use `WebFetch` with `urls` for one question about up to ten pages, and `WebSearch` with `queries` for up to five searches with the same domain filters. When chaining file search/read directly with shell commands or pipes, use `rg` (built-in ripgrep), `dc-glob`, and `dc-read` (honoring `.gitignore` with line numbers; e.g. `rg "HeaderBar" src -g "*.vue" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use native `Read` for images)—instead of raw `cat`/`sed`/`head`/`tail`/`grep`/`find`.
 - Foreground `Bash` persists `cwd` across calls: once you `cd` into a directory, do not repeat `cd <dir> &&` on every command; use `(cd <dir> && ...)` or `git -C <dir>` for one-off directory switches. Explicit background tasks (`run_in_background: true`) still start in the workspace root.
 - Foreground `Bash` kills its entire process tree (including auto-spawned helper daemons) when the call ends. Start any long-running service that must survive across calls (e.g. a frontend dev server like `vite`/`pnpm dev`, a backend server, or a local daemon) with `detach: true`.
 - File placement: for project-related files, do NOT write them to the OS temp directory (`/tmp`, `$TEMP`, `AppData\Local\Temp`); write project-related temporary/scratch files under `./temp/`, project-related non-temporary files under `./permanent/`, and documentation under `./docs/` in the current workspace."#;
@@ -557,9 +558,28 @@ pub(crate) fn change_lines_reminder(lines: Vec<String>) -> Option<String> {
     (!lines.is_empty()).then(|| format!("<system-reminder>\n{}\n</system-reminder>", lines.join("\n")))
 }
 
-/// The session's date as its own reminder.
-pub fn date_reminder(date: &str) -> String {
-    format!("<system-reminder>\nToday's date is {date}.\n</system-reminder>")
+/// The session's date and time as its own reminder. `stamp` is normally
+/// [`date_time_stamp`], e.g. `Fri 2026-12-11 14:30:00 (UTC+8)`.
+pub fn date_reminder(stamp: &str) -> String {
+    format!("<system-reminder>\nThe current date and time is {stamp}.\n</system-reminder>")
+}
+
+/// Formats a local time as `Fri 2026-12-11 14:30:00 (UTC+8)`; minutes appear
+/// in the offset only when non-zero (`UTC+5:30`, `UTC-3`).
+pub fn date_time_stamp<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::Offset as _;
+    let seconds = now.offset().fix().local_minus_utc();
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let (hours, minutes) = (seconds.abs() / 3600, seconds.abs() % 3600 / 60);
+    let offset = if minutes == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{minutes:02}")
+    };
+    format!("{} ({offset})", now.format("%a %Y-%m-%d %H:%M:%S"))
 }
 
 /// Structured provenance describing where a session was initiated and by whom.
@@ -811,11 +831,24 @@ pub fn compose_customized(
     memory: &MemoryConfig,
     name: &str,
 ) -> String {
+    compose_request_template(custom_prompt, user, memory, name).0
+}
+
+pub(crate) fn compose_request_template(
+    custom_prompt: Option<&str>,
+    user: &crate::services::customization::SystemPrompt,
+    memory: &MemoryConfig,
+    name: &str,
+) -> (String, Option<file_editing::Slot>) {
     use crate::services::customization::PromptMode;
     let text = user.text.trim();
-    let mut sections = match user.mode {
-        PromptMode::Replace if !text.is_empty() => vec![text.to_owned()],
-        _ => static_sections(memory, name),
+    let (mut sections, slot) = match user.mode {
+        PromptMode::Replace if !text.is_empty() => (vec![text.to_owned()], None),
+        _ => {
+            let sections = static_sections(memory, name);
+            let slot = file_editing::Slot::after_identity(&sections[0]);
+            (sections, Some(slot))
+        }
     };
     if user.mode == PromptMode::Append && !text.is_empty() {
         sections.push(text.to_owned());
@@ -823,7 +856,7 @@ pub fn compose_customized(
     if let Some(custom) = custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("<additional_instructions>\n{custom}\n</additional_instructions>"));
     }
-    sections.join("\n\n")
+    (sections.join("\n\n"), slot)
 }
 
 /// Static sections come first and never vary within a session, so providers can
@@ -854,7 +887,7 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
     }
     vec![
         format!("{IDENTITY_PREFIX}{name}{IDENTITY_SUFFIX}"),
-        CODE_BEHAVIOR.trim().into(),
+        file_editing::preview(),
         BEHAVIOR.trim().into(),
         guidance.join("\n\n"),
     ]
@@ -917,7 +950,7 @@ pub fn date_for_session(root: &Path, session: &str) -> String {
             return saved;
         }
     }
-    let reminder = date_reminder(&chrono::Local::now().format("%Y-%m-%d").to_string());
+    let reminder = date_reminder(&date_time_stamp(&chrono::Local::now()));
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -925,9 +958,12 @@ pub fn date_for_session(root: &Path, session: &str) -> String {
     reminder
 }
 
-/// The date recorded in a date reminder, `YYYY-MM-DD`.
+/// The date recorded in a date reminder, `YYYY-MM-DD`. Reminders frozen by
+/// older versions (`Today's date is ...`) are still read.
 pub fn reminder_date(reminder: &str) -> Option<String> {
-    static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Today's date is (\d{4}-\d{2}-\d{2})\.").unwrap());
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:Today's date is|The current date and time is(?: [A-Za-z]{3})?) (\d{4}-\d{2}-\d{2})\b").unwrap()
+    });
     DATE.captures(reminder).map(|captures| captures[1].to_owned())
 }
 
@@ -1047,11 +1083,37 @@ fn environment_section(workspace: Option<&Path>) -> String {
     if let Some(version) = NODE_VERSION.as_deref() {
         lines.push(format!(" - Node.js version: {version}"));
     }
-    if let Some(line) = crate::tools::python::environment_line(workspace) {
-        lines.push(line);
-    }
+    let python = crate::tools::python::environment_line(workspace);
+    let missing = missing_programs_line(
+        std::env::var_os("PATH").as_deref(),
+        python.is_some(),
+        crate::tools::uses_brush_shell(),
+    );
+    lines.extend(python);
+    lines.extend(missing);
     lines.push(" - Downloads and extracted archives are untrusted. Give each a fresh, empty directory, keep scripts elsewhere, and pass paths as arguments instead of running tools inside the download. Python loads code from the script folder and the working directory, so a planted `json.py` runs on `import json`; use `-I` when Python reads them. Code the user asked you to build or run is exempt.".to_string());
     lines.join("\n")
+}
+
+fn missing_programs_line(
+    paths: Option<&std::ffi::OsStr>,
+    python_available: bool,
+    brush_shell: bool,
+) -> Option<String> {
+    let installed = |name| crate::skills::states::program_on_path(name, paths);
+    let mut missing: Vec<_> = ["rg", "xvfb-run", "codegraph", "node"]
+        .into_iter()
+        .filter(|&name| name != "xvfb-run" || cfg!(target_os = "linux"))
+        .filter(|&name| name != "rg" || !brush_shell)
+        .filter(|&name| !installed(name))
+        .collect();
+    if !python_available && !installed("python") && !installed("python3") {
+        missing.push("python");
+    }
+    (!missing.is_empty()).then(|| format!(
+        " - Not installed: {}. Install missing commands before using them (user-local, no sudo).",
+        missing.join(", ")
+    ))
 }
 
 /// The labels the environment block uses for each architecture, so the prompt
@@ -1208,10 +1270,13 @@ pub fn cache_blocks(system: &str) -> Option<Vec<(String, bool)>> {
         return None;
     }
     let mut blocks = vec![(identity.to_owned(), true)];
-    for section in [CODE_BEHAVIOR.trim(), BEHAVIOR.trim()] {
-        rest = rest.strip_prefix(section)?.strip_prefix("\n\n")?;
-        blocks.push((section.to_owned(), true));
-    }
+    let after_code = file_editing::strip_code(rest)?;
+    blocks.push((rest[..rest.len() - after_code.len()].to_owned(), true));
+    rest = after_code
+        .strip_prefix("\n\n")?
+        .strip_prefix(BEHAVIOR.trim())?
+        .strip_prefix("\n\n")?;
+    blocks.push((BEHAVIOR.trim().into(), true));
     // Common and scoped guidance share a breakpoint regardless of scope count.
     let guidance = rest;
     rest = rest.strip_prefix(MEMORY_GUIDANCE.trim())?;
@@ -1712,6 +1777,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_programs_line_uses_injected_path_and_omits_installed_tools() {
+        let bin = tempfile::tempdir().unwrap();
+        let paths = Some(bin.path().as_os_str());
+        let missing = missing_programs_line(paths, true, false).unwrap();
+        assert!(missing.contains("rg"));
+        assert_eq!(missing.contains("xvfb-run"), cfg!(target_os = "linux"));
+        assert!(!missing.contains("python"));
+        for name in ["rg", "xvfb-run", "codegraph", "node"] {
+            let path = bin.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        assert!(missing_programs_line(paths, true, false).is_none());
+        assert!(missing_programs_line(paths, false, false).unwrap().contains("Not installed: python."));
+    }
+
+    #[test]
+    fn missing_programs_line_omits_brush_rg_even_without_a_path_executable() {
+        let empty = tempfile::tempdir().unwrap();
+        let missing = missing_programs_line(Some(empty.path().as_os_str()), true, true).unwrap();
+        assert!(!missing.contains("rg"));
+        assert!(missing.contains("codegraph"));
+    }
+
+    #[test]
     fn environment_section_lists_facts_in_order_without_a_model_line() {
         let workspace = tempfile::tempdir().unwrap();
         let system = environment_reminder(Some(workspace.path()));
@@ -1749,8 +1843,31 @@ mod tests {
             );
         }
         assert!(!system.contains("Today's date"), "the date is its own reminder");
+        assert!(!system.contains("The current date and time"), "the date is its own reminder");
         assert_eq!(reminder_date(&date_reminder("2026-11-19")).as_deref(), Some("2026-11-19"));
         println!("environment section:\n{system}");
+    }
+
+    #[test]
+    fn date_reminder_carries_weekday_time_and_utc_offset() {
+        use chrono::TimeZone as _;
+        let east = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = east.with_ymd_and_hms(2026, 12, 11, 14, 30, 0).unwrap();
+        let reminder = date_reminder(&date_time_stamp(&now));
+        assert_eq!(
+            reminder,
+            "<system-reminder>\nThe current date and time is Fri 2026-12-11 14:30:00 (UTC+8).\n</system-reminder>"
+        );
+        assert_eq!(reminder_date(&reminder).as_deref(), Some("2026-12-11"));
+        let india = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        assert!(date_time_stamp(&india.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()).ends_with("(UTC+5:30)"));
+        let west = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        assert!(date_time_stamp(&west.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()).ends_with("(UTC-3)"));
+        assert_eq!(
+            reminder_date("<system-reminder>\nToday's date is 2026-11-19.\n</system-reminder>").as_deref(),
+            Some("2026-11-19"),
+            "reminders frozen by older versions still parse"
+        );
     }
 
     #[test]
@@ -1937,6 +2054,18 @@ mod tests {
         }
         let end: String = system.chars().skip(system.chars().count().saturating_sub(160)).collect();
         println!("system prompt end:\n{end}");
+    }
+
+    #[test]
+    fn parallel_call_rule_lives_with_shell_batching_outside_static_cache_blocks() {
+        let rules = SessionReminders::default().system_rules();
+        let system = compose_system_prompt_in(Some(&rules), PromptProfile::Code);
+        let blocks = cache_blocks(&system).unwrap();
+        assert_eq!(blocks.iter().filter(|(_, cached)| *cached).count(), 4);
+        let rule = "send them together as parallel tool calls in one response";
+        assert_eq!(system.matches(rule).count(), 1);
+        let (text, cached) = blocks.iter().find(|(text, _)| text.contains(rule)).unwrap();
+        assert!(!cached && text.contains("Combine sequential shell steps into ONE `Bash` call"));
     }
 
     #[test]
@@ -2605,7 +2734,9 @@ mod tests {
             &[("codegraph".to_owned(), "codegraph explore".to_owned())],
         );
         experience_for_session(root, session, Some(root), true, &[]);
-        knowledge::prepare(root, session, Some(root), true, true);
+        knowledge::prepare(root, session, Some(root), true, true)
+            .finish(|| Ok(Vec::new()))
+            .unwrap();
         std::fs::write(
             crate::session_files::environment_file(
                 root,

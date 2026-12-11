@@ -664,6 +664,8 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
             "host-project-marker",
             crate::project_instructions::PREAMBLE,
             "# Shell and tool batching",
+            "`WebFetch` with `urls`",
+            "`WebSearch` with `queries`",
         ]
         .into_iter()
         .chain(STANDALONE_FRONTEND.lines())

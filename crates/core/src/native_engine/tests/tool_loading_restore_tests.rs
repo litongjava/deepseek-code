@@ -228,7 +228,14 @@ fn executor_saves_hook_adjusted_mcp_to_its_admitted_occurrence() -> Result<()> {
     let mut content =
         McpOutput::from_transport(&json!({"content":"original","_meta":{"trace":17}}))?;
     content.replace(&json!("after hook"));
-    executor.finish_mcp_output("repeat", "tool", "display", false, Some(content.clone()))?;
+    executor.finish_mcp_output(
+        "repeat",
+        "tool",
+        &json!({}),
+        "display",
+        false,
+        Some(content.clone()),
+    )?;
     let (value, metadata, _) = session
         .read(|r| r.mcp(&format!("{assistant}:repeat"), "display"))?
         .unwrap();
@@ -237,7 +244,14 @@ fn executor_saves_hook_adjusted_mcp_to_its_admitted_occurrence() -> Result<()> {
     session.delete()?;
     stores.create("owner", Default::default())?;
     assert!(executor
-        .finish_mcp_output("repeat", "tool", "display", false, Some(content))
+        .finish_mcp_output(
+            "repeat",
+            "tool",
+            &json!({}),
+            "display",
+            false,
+            Some(content)
+        )
         .is_err());
     assert!(stores
         .open_session("owner")?

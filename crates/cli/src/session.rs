@@ -3891,9 +3891,12 @@ impl Session {
                             progress.set_activity("Composing");
                             continue;
                         }
-                        if let Some(sdk)=&self.sdk_permissions {
-                            let answer=self.sdk_cancellable(sdk.ask_question(&request_id,&tool_use_id,&question,&tool_input)).await?;
-                            self.engine.resume_with_answer(&request_id,answer).await?;
+                        if let Some(sdk) = &self.sdk_permissions {
+                            let answer = self.sdk_cancellable(sdk.ask_question(&request_id, &tool_use_id, &question, &tool_input)).await?;
+                            if answer.is_none() && tool_input["planApproval"] == true {
+                                bail!("SDK host declined the plan review");
+                            }
+                            self.engine.resume_with_question_answer(&request_id, answer).await?;
                             progress.set_activity("Composing");
                             continue;
                         }

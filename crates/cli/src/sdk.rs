@@ -9,7 +9,7 @@ use deepseek_code_core::native_engine::permission_response::PermissionResponse;
 use deepseek_code_core::services::input_queue::{self, QueueMode, QueueState};
 use serde_json::{json, Value};
 enum Reply {
-    Question(String),
+    Question(Option<String>),
     Permission(PermissionResponse),
 }
 use std::{
@@ -61,7 +61,7 @@ impl Permissions {
         tool_use_id: &str,
         question: &str,
         original: &Value,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         ensure!(
             original["question"] == question,
             "Active question does not match its tool input"
@@ -232,7 +232,7 @@ impl Permissions {
                                 .context("SDK session permission updates unavailable")?
                                 .apply(updates)?;
                         }
-                        Ok(Reply::Question(answer))
+                        Ok(Reply::Question(Some(answer)))
                     } else {
                         let updated_input = result
                             .get("updatedInput")
@@ -257,9 +257,6 @@ impl Permissions {
                         }))
                     }
                 }
-                Some("deny") if matches!(kind, RequestKind::Question(_)) => {
-                    bail!("SDK host declined the user question")
-                }
                 Some("deny") => {
                     let message = result
                         .get("message")
@@ -276,6 +273,10 @@ impl Permissions {
                         })
                         .transpose()?
                         .unwrap_or(false);
+                    if matches!(kind, RequestKind::Question(_)) {
+                        ensure!(!interrupt, "Interrupted by SDK host: {message}");
+                        return Ok(Reply::Question(None));
+                    }
                     Ok(Reply::Permission(PermissionResponse::Deny {
                         message,
                         interrupt,

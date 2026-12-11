@@ -58,7 +58,7 @@ impl ToolCallHandler for BridgeHandler {
         let sent = self
             .tx
             .send(NestedRequest {
-                name: request.name,
+                name: unqualified_tool_name(&request.name).to_owned(),
                 args: request.args,
                 reply: reply_tx,
                 alive: alive_rx,

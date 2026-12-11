@@ -679,7 +679,7 @@ const SwarmCollaboration: React.FC = () => {
               <span className="text-[11px] text-deepseek-textSecondary">
                 {isAnalyzing ? t('agentPanels.swarm.analyzingComplexity') : inputTask
                   ? t('agentPanels.swarm.complexityScore', { score: analyzeComplexity(inputTask), max: 10 })
-                  : t('agentPanels.swarm.enterTask')}
+                  : t('agentPanels.swarm.enterTask', { action: t('agentPanels.swarm.analyze') })}
               </span>
             </div>
             {!session || session.status === 'completed' || session.status === 'failed' ? (

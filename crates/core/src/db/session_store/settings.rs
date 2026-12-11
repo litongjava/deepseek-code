@@ -315,6 +315,8 @@ pub const RESTART_REQUEST: Setting<crate::services::restart_requests::Request> =
 pub const EXTRA_SYSTEM_PROMPT: Setting<String> = Setting::new("cli.extra-system-prompt");
 pub const MICROCOMPACT: Setting<Microcompact> = Setting::new("microcompact");
 pub const SESSION_START_CONTEXT: Setting<String> = Setting::new("session-start-context");
+pub(crate) const MISSING_COMMAND_NOTICES: Setting<std::collections::BTreeSet<String>> =
+    Setting::new("shell.missing-command-notices");
 pub const SEEN_INSTRUCTIONS: Setting<Vec<(PathBuf, String)>> =
     Setting::new("lifecycle-instructions");
 pub const INSTRUCTIONS_BOUNDARY: Setting<String> = Setting::new("lifecycle-instructions.boundary");

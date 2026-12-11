@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use crate::config::{ModelConfig, ProviderConfig};
 use super::super::AppState;
 
+mod third_party;
+
 type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn fail(status: StatusCode, message: impl ToString) -> (StatusCode, Json<Value>) { (status, Json(json!({"error": message.to_string()}))) }
 fn bad(message: impl ToString) -> (StatusCode, Json<Value>) { fail(StatusCode::BAD_REQUEST, message) }
@@ -285,6 +287,7 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/providers", get(providers_list).post(providers_create))
         .route("/api/providers/{id}", patch(providers_patch).delete(providers_delete))
         .route("/api/providers/models", get(providers_models_list))
+        .route("/api/providers/third-party", third_party::route())
         .route("/api/providers/{id}/fetch-models", post(fetch_models))
 }
 

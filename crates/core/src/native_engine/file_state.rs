@@ -5,6 +5,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod codegraph;
+pub(super) use codegraph::CodegraphViews;
+
 /// Modification time (ns since the epoch) and length.
 type Stamp = (u128, u64);
 
@@ -22,6 +25,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Default)]
 pub(super) struct FileState {
     seen: HashMap<String, Stamp>,
+    pub(super) views: CodegraphViews,
     loaded: bool,
     pub(super) session: Option<crate::db::session_store::SessionDb>,
 }
@@ -50,10 +54,7 @@ impl FileState {
                 continue;
             }
             if !fence {
-                if let Some(name) = line
-                    .strip_prefix("**`")
-                    .and_then(|s| s.split_once("`**").map(|(name, _)| name))
-                {
+                if let Some(name) = codegraph::file_header(line) {
                     path = root
                         .join(name)
                         .canonicalize()
@@ -106,10 +107,8 @@ impl FileState {
                     }
                 }
                 fence = false;
-            } else if let Some((number, source)) = line.split_once('\t') {
-                if let Ok(number) = number.trim().parse::<usize>() {
-                    lines.push((number, source.into()));
-                }
+            } else if let Some((number, source)) = codegraph::numbered_line(line) {
+                lines.push((number, source.into()));
             }
         }
     }

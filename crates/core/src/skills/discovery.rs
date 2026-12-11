@@ -166,14 +166,23 @@ pub fn discover_runtime_from(
 }
 
 /// Discover all skills before applying `skill-states.json` or active mode filtering.
-/// Used by configuration panels (such as `/mode`) to list every available skill.
+/// Used by configuration panels (such as `/mode` and `/skills`) to list every available skill.
 pub fn discover_unfiltered(data_dir: &Path, workspace: &Path) -> BTreeMap<String, SkillCommand> {
     let mut commands = BTreeMap::new();
+    let mut invalid = Vec::new();
     let bundled_root = bundled_dir(data_dir);
-    let _ = scan_bundled_dir(&bundled_root, &mut commands, None);
-    let _ = scan_data_dir(&data_dir.join("skills"), &mut commands, None);
-    let _ = scan_config_impl(&workspace.join(".claude"), &mut commands, None);
-    let _ = scan_config_impl(&workspace.join(".agents"), &mut commands, None);
+    let _ = scan_bundled_dir(&bundled_root, &mut commands, Some(&mut invalid));
+    let _ = scan_data_dir(&data_dir.join("skills"), &mut commands, Some(&mut invalid));
+    let _ = scan_config_impl(
+        &workspace.join(".claude"),
+        &mut commands,
+        Some(&mut invalid),
+    );
+    let _ = scan_config_impl(
+        &workspace.join(".agents"),
+        &mut commands,
+        Some(&mut invalid),
+    );
     commands
 }
 
@@ -458,7 +467,10 @@ fn scan_data_dir(
         root,
         true,
         invalid.as_deref_mut(),
-        super::bundled_install::visible_entry,
+        |entry| {
+            super::bundled_install::visible_entry(entry)
+                && !(entry.depth() == 1 && entry.file_name() == "bundled")
+        },
     )? {
         let invalid_path = path.clone();
         let first = path
@@ -545,7 +557,7 @@ fn collect_paths(
     let mut invalid = invalid;
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
+        .follow_links(true)
         .max_depth(16)
         .into_iter()
         .filter_entry(visible)
@@ -1751,5 +1763,80 @@ mod tests {
             "---\nname: bad\nenabled: NOT_A_BOOL\n---\nBroken",
         );
         assert_eq!(invalid_skill_files(&data, &workspace), vec![bad]);
+    }
+
+    #[test]
+    fn discover_unfiltered_skips_invalid_files_and_keeps_valid_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let data = temp.path().join("data");
+        let skills = data.join("skills");
+        write_skill(
+            &skills,
+            "aaa-bad",
+            "---\nname: bad\nenabled: NOT_A_BOOL\n---\nBroken",
+        );
+        write_skill(
+            &skills,
+            "zzz-good",
+            "---\nname: good\ndescription: Good fixture\n---\nUseful",
+        );
+        let found = discover_unfiltered(&data, &workspace);
+        assert!(found.contains_key("good"));
+    }
+
+    #[tokio::test]
+    async fn linked_user_skill_directory_is_discovered_and_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("other-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target = temp.path().join("external-repo").join("deepseek-browser-use");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("SKILL.md"),
+            "---\nname: deepseek-browser-use\ndescription: Browser automation\n---\nUse dsb.\n",
+        )
+        .unwrap();
+
+        let data = temp.path().join("data");
+        let skills_root = data.join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        let link = skills_root.join("deepseek-browser-use");
+
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J should succeed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+
+        let unfiltered = discover_unfiltered(&data, &workspace);
+        assert!(
+            unfiltered.contains_key("deepseek-browser-use"),
+            "discover_unfiltered should follow linked user skill directories"
+        );
+        let runtime = discover(&data, &workspace).unwrap();
+        assert!(
+            runtime.contains_key("deepseek-browser-use"),
+            "discover should follow linked user skill directories"
+        );
+
+        let listed = crate::skills::SkillsManager::with_path(skills_root)
+            .load_skills()
+            .await
+            .expect("SkillsManager::load_skills should not reject linked user skills");
+        assert!(
+            listed.iter().any(|s| s.name == "deepseek-browser-use"),
+            "SkillsManager::load_skills should include linked user skills"
+        );
     }
 }

@@ -11,8 +11,9 @@ import SearchSettings from './SearchSettings';
 import ServicesSettings from './ServicesSettings';
 import CustomizePage from './CustomizePage';
 import TaskList from './TaskList';
+import TaskRunHistory, { type HistoryState } from './TaskRunHistory';
 import NewTaskModal from './NewTaskModal';
-import { taskAPI, TaskInfo } from '../utils/tauriAPI';
+import { taskAPI, type CreateTaskRequest, type TaskInfo } from '../utils/tauriAPI';
 import { useI18n } from '../hooks/useI18n';
 import GeneralPreferences from './GeneralPreferences';
 import { SettingsRow, SettingsSection } from './ui/SettingsSection';
@@ -79,6 +80,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskInfo | undefined>(undefined);
   const [tasksLoading, setTasksLoading] = useState(false);
+  const [history, setHistory] = useState<HistoryState | null>(null);
 
   const isSelfHosted = localStorage.getItem('user_mode') === 'selfhosted';
 
@@ -217,49 +219,12 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     }
   };
 
-  const handleCreateTask = async (taskData: {
-    name: string;
-    description?: string;
-    cron_expression: string;
-    task_type: string;
-    task_config: string;
-    conversation_id?: string;
-  }) => {
-    try {
-      await taskAPI.createTask(taskData);
-      setShowNewTaskModal(false);
-      await loadTasks();
-    } catch (e) {
-      console.error('Failed to create task:', e);
-      window.alert(t('tasks.createFailed', { error: e instanceof Error ? getErrorMessage(e) : String(e) }));
-    }
-  };
-
-  const handleUpdateTask = async (taskData: {
-    name: string;
-    description?: string;
-    cron_expression: string;
-    task_type: string;
-    task_config: string;
-    conversation_id?: string;
-  }) => {
-    if (!editingTask) return;
-    try {
-      await taskAPI.updateTask({
-        id: editingTask.id,
-        name: taskData.name,
-        description: taskData.description,
-        cron_expression: taskData.cron_expression,
-        task_type: taskData.task_type,
-        task_config: taskData.task_config,
-      });
-      setShowNewTaskModal(false);
-      setEditingTask(undefined);
-      await loadTasks();
-    } catch (e) {
-      console.error('Failed to update task:', e);
-      window.alert(t('tasks.updateFailed', { error: e instanceof Error ? getErrorMessage(e) : String(e) }));
-    }
+  const handleSaveTask = async (taskData: CreateTaskRequest) => {
+    if (editingTask) await taskAPI.updateTask({ id: editingTask.id, ...taskData });
+    else await taskAPI.createTask(taskData);
+    setShowNewTaskModal(false);
+    setEditingTask(undefined);
+    await loadTasks();
   };
 
   const handleDeleteTask = async (id: string) => {
@@ -272,13 +237,18 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     }
   };
 
-  const handleExecuteNow = async (id: string) => {
+  const showHistory = async (task: TaskInfo, execute = false) => {
+    const selection = { task };
+    setHistory(selection);
     try {
-      await taskAPI.executeNow(id);
-      await loadTasks();
+      if (execute) {
+        await taskAPI.executeNow(task.id);
+        void loadTasks();
+      }
+      const runs = await taskAPI.getTaskRuns(task.id);
+      setHistory(current => current === selection ? { task, runs } : current);
     } catch (e) {
-      console.error('Failed to execute task:', e);
-      window.alert(t('tasks.executeFailed', { error: e instanceof Error ? getErrorMessage(e) : String(e) }));
+      setHistory(current => current === selection ? { task, error: getErrorMessage(e, t('common.error')) } : current);
     }
   };
 
@@ -360,17 +330,18 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
                     tasks={tasks}
                     onEdit={handleEditTask}
                     onDelete={handleDeleteTask}
-                    onExecute={handleExecuteNow}
+                    onExecute={task => showHistory(task, true)}
+                    onHistory={task => showHistory(task)}
                     onToggle={handleToggleTask}
                     onAdd={handleAddTask}
                   />
                 )}
-                <NewTaskModal
-                  open={showNewTaskModal}
+                {history && <TaskRunHistory history={history} onClose={() => setHistory(null)} />}
+                {showNewTaskModal && <NewTaskModal
                   initialTask={editingTask}
                   onClose={() => { setShowNewTaskModal(false); setEditingTask(undefined); }}
-                  onSave={editingTask ? handleUpdateTask : handleCreateTask}
-                />
+                  onSave={handleSaveTask}
+                />}
               </div>
             )}
           </div>}

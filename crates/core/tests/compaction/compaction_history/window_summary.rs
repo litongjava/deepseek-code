@@ -213,9 +213,23 @@ async fn oversized_required_item_keeps_the_original_window() -> anyhow::Result<(
             0,
         )
     })??;
-    // Measure the ordinary provider projection of this oversized result
-    // before introducing pressure. Normal replay has its own per-result cap.
+    // Measure the full ordinary request (including this host's tool catalog)
+    // before testing either side of the input limit with compaction enabled.
+    use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+    use deepseek_code_core::native_engine::request_context::ContextUsage;
+    fill_window(&f)?;
+    let shard = f.store.db.open_session(&f.id)?;
+    shard.write(|w| {
+        w.set_setting(
+            PREFERENCES,
+            &Preferences {
+                autocompact_off: true,
+                ..Default::default()
+            },
+        )
+    })?;
     f.send_normal(None).await;
+    shard.write(|w| w.set_setting(PREFERENCES, &Preferences::default()))?;
     let tool_content = |request: &Value| {
         request["messages"]
             .as_array()
@@ -225,16 +239,19 @@ async fn oversized_required_item_keeps_the_original_window() -> anyhow::Result<(
             .unwrap()["content"]
             .clone()
     };
-    let before = tool_content(&f.requests.lock().unwrap()[0]);
+    let ordinary = f.requests.lock().unwrap()[0].clone();
+    let before = tool_content(&ordinary);
     assert!(before.as_str().unwrap().contains("still pending"));
-    let estimated = fill_window(&f)?;
-    // The fitting margin also covers the tool definitions sent with the
-    // request, which grow with the default shell's description.
-    for (margin, fits) in [(12_000, false), (24_000, true)] {
-        f.provider.models[0].context_window = Some((estimated + margin) as u32);
+    let input = ContextUsage::from_body("openai-completions", &ordinary, None, 0)
+        .estimated_input_tokens
+        .expect("fully measurable text request");
+    let limit = u32::try_from(input)? + f.provider.models[0].max_tokens.unwrap();
+    for (window, fits) in [(limit - 512, false), (limit + 512, true)] {
+        f.provider.models[0].context_window = Some(window);
         let request: ChatRequest = serde_json::from_value(json!({
             "conversation_id":f.id, "messages":f.store.model_history(&f.id,&f.provider.api_format)?,
             "model":"model", "provider_id":"fixture", "workspace_path":f.root.path(),
+            "system_prompt":"Custom session instructions",
         }))?;
         let mut events = f.engine().send_message_with_history(request, false).await?;
         let mut diagnostics = Vec::new();
@@ -286,6 +303,8 @@ async fn oversized_required_item_keeps_the_original_window() -> anyhow::Result<(
 #[tokio::test]
 async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
 ) -> anyhow::Result<()> {
+    use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+    use deepseek_code_core::native_engine::request_context::ContextUsage;
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     use deepseek_code_core::services::customization::{self, Customization, ToolLoading};
 
@@ -321,11 +340,50 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
             )
         })??;
     }
-    f.provider.models[0].context_window = Some((fill_window(&f)? + 26_000) as u32);
+    fill_window(&f)?;
+    // The Feishu entry point supplies admitted history and its lease, with no
+    // assistant_message_id. Measure that request including this host's tools.
+    let shard = f.store.db.open_session(&f.id)?;
+    let lease = Arc::new(shard.acquire_execution()?);
+    let (messages, boundary) = shard.read(|r| r.model_history(&f.provider.api_format))?;
+    let request: ChatRequest = serde_json::from_value(
+        json!({"conversation_id":f.id, "messages":messages,
+        "context_boundary":boundary, "assistant_message_id":null, "model":"model","provider_id":"fixture",
+        "workspace_path":f.root.path()}),
+    )?;
+    shard.write(|w| {
+        w.set_setting(
+            PREFERENCES,
+            &Preferences {
+                autocompact_off: true,
+                ..Default::default()
+            },
+        )
+    })?;
+    let mut probe = f
+        .engine()
+        .send_message_with_lease(request.clone(), false, lease.clone())
+        .await?;
+    while let Some(event) = probe.recv().await {
+        assert!(!matches!(event, EngineEvent::Error(_)), "{event:?}");
+    }
+    shard.write(|w| w.set_setting(PREFERENCES, &Preferences::default()))?;
+    let usage = {
+        let measured = f.requests.lock().unwrap();
+        assert_eq!(measured.len(), 1);
+        ContextUsage::from_body("anthropic-messages", &measured[0], None, 0)
+    };
+    let input = usage
+        .estimated_input_tokens
+        .expect("measurable ordinary request");
+    let reserve = usage.sent_output_reserve.expect("Anthropic max_tokens");
+    // Leave input room for the four small live results as well as the output reserve.
+    f.provider.models[0].context_window = Some(u32::try_from(input + 2_048 + reserve)?);
 
     // Make four calls so request five crosses the retry boundary with a live
     // suffix. None of these steps has an assistant segment to flush.
-    let requests = f.requests.clone();
+    let live_requests = Arc::new(Mutex::new(Vec::new()));
+    let requests = live_requests.clone();
     let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
         let mut requests = requests.lock().unwrap();
         let step = requests.len();
@@ -354,16 +412,6 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
     f.provider.base_url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    // This is the Feishu inbound entry point: admitted history and its lease,
-    // no assistant_message_id, and the engine saves the final response.
-    let shard = f.store.db.open_session(&f.id)?;
-    let lease = Arc::new(shard.acquire_execution()?);
-    let (messages, boundary) = shard.read(|r| r.model_history(&f.provider.api_format))?;
-    let request: ChatRequest = serde_json::from_value(
-        json!({"conversation_id":f.id, "messages":messages,
-        "context_boundary":boundary, "assistant_message_id":null, "model":"model","provider_id":"fixture",
-        "workspace_path":f.root.path()}),
-    )?;
     let mut events = f
         .engine()
         .send_message_with_lease(request, true, lease)
@@ -390,7 +438,7 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
     assert_eq!(tasks[0]["subject"], "Release package");
     let id = tasks[0]["id"].as_str().unwrap();
     {
-        let requests = f.requests.lock().unwrap();
+        let requests = live_requests.lock().unwrap();
         assert_eq!(requests.len(), 5);
         for (step, request) in requests.iter().enumerate().skip(1) {
             let results: Vec<_> = request["messages"]

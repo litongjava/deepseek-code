@@ -110,13 +110,57 @@ pub(crate) fn mcp_snapshot(
     Ok(usage)
 }
 
-/// Combined skill usage and MCP last-used timestamps from a single query over
-/// one SQLite connection, so callers that need both scan each shard only once.
-pub(crate) fn panel_snapshot(
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RawPanelShard {
+    /// Per skill name: `(timestamp_secs, timestamp_subsec_nanos, estimated_tokens)` per invocation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skills: BTreeMap<String, Vec<(i64, u32, u64)>>,
+    /// Per MCP server name: latest `(timestamp_secs, timestamp_subsec_nanos)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_last_used: BTreeMap<String, (i64, u32)>,
+}
+
+impl RawPanelShard {
+    pub(crate) fn merge_into(
+        &self,
+        now: DateTime<Utc>,
+        skills_out: &mut BTreeMap<String, Usage>,
+        mcp_out: &mut BTreeMap<String, DateTime<Utc>>,
+    ) {
+        let since = now - chrono::Duration::days(7);
+        for (name, events) in &self.skills {
+            let entry = skills_out.entry(name.clone()).or_default();
+            for &(secs, nanos, tokens) in events {
+                let Some(created_at) = DateTime::from_timestamp(secs, nanos) else {
+                    continue;
+                };
+                entry.uses = entry.uses.saturating_add(1);
+                if entry.last_used.is_none_or(|last| created_at > last) {
+                    entry.last_used = Some(created_at);
+                }
+                if created_at >= since {
+                    entry.tokens_7d = entry.tokens_7d.saturating_add(tokens);
+                }
+            }
+        }
+        for (server, &(secs, nanos)) in &self.mcp_last_used {
+            let Some(at) = DateTime::from_timestamp(secs, nanos) else {
+                continue;
+            };
+            let last = mcp_out.entry(server.clone()).or_insert(at);
+            if at > *last {
+                *last = at;
+            }
+        }
+    }
+}
+
+/// Combined raw skill invocations and MCP last-used timestamps from a single
+/// query over one SQLite connection, suitable for per-shard incremental caching.
+pub(crate) fn panel_snapshot_raw(
     conn: &rusqlite::Connection,
-    now: DateTime<Utc>,
     cancelled: &impl Fn() -> bool,
-) -> Result<(BTreeMap<String, Usage>, BTreeMap<String, DateTime<Utc>>)> {
+) -> Result<RawPanelShard> {
     let mut statement = conn.prepare(
         "SELECT t.name, t.input, t.output, m.created_at FROM deepseek_code_tool_calls t \
               JOIN deepseek_code_messages m ON m.id = t.message_id \
@@ -130,9 +174,7 @@ pub(crate) fn panel_snapshot(
             row.get::<_, String>(3)?,
         ))
     })?;
-    let since = now - chrono::Duration::days(7);
-    let mut skills = BTreeMap::<String, Usage>::new();
-    let mut mcp = BTreeMap::<String, DateTime<Utc>>::new();
+    let mut shard = RawPanelShard::default();
     for row in rows {
         anyhow::ensure!(!cancelled(), "Usage scan cancelled");
         let (tool_name, input, output, created_at) = row?;
@@ -141,6 +183,7 @@ pub(crate) fn panel_snapshot(
         else {
             continue;
         };
+        let stamp = (created_at.timestamp(), created_at.timestamp_subsec_nanos());
         if tool_name == "Skill" {
             let Some(name) = input
                 .as_deref()
@@ -149,24 +192,34 @@ pub(crate) fn panel_snapshot(
             else {
                 continue;
             };
-            let entry = skills.entry(name).or_default();
-            entry.uses += 1;
-            if entry.last_used.is_none_or(|last| created_at > last) {
-                entry.last_used = Some(created_at);
-            }
-            if created_at >= since {
-                entry.tokens_7d += estimate_tokens(output.as_deref().unwrap_or(""));
-            }
+            let tokens = estimate_tokens(output.as_deref().unwrap_or(""));
+            shard.skills.entry(name).or_default().push((stamp.0, stamp.1, tokens));
         } else if let Some((server, _tool)) = tool_name
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
         {
-            let entry = mcp.entry(server.to_owned()).or_insert(created_at);
-            if created_at > *entry {
-                *entry = created_at;
+            let entry = shard.mcp_last_used.entry(server.to_owned()).or_insert(stamp);
+            if stamp > *entry {
+                *entry = stamp;
             }
         }
     }
+    Ok(shard)
+}
+
+/// Combined skill usage and MCP last-used timestamps from a single query over
+/// one SQLite connection, so callers that need both scan each shard only once.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn panel_snapshot(
+    conn: &rusqlite::Connection,
+    now: DateTime<Utc>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(BTreeMap<String, Usage>, BTreeMap<String, DateTime<Utc>>)> {
+    let raw = panel_snapshot_raw(conn, cancelled)?;
+    let mut skills = BTreeMap::new();
+    let mut mcp = BTreeMap::new();
+    raw.merge_into(now, &mut skills, &mut mcp);
     Ok((skills, mcp))
 }
 

@@ -912,6 +912,10 @@ async fn model_invokes_image_tool_and_receives_persisted_actual_image() {
 #[tokio::test]
 async fn native_window_survives_reload_fork_and_actual_next_request_without_rewriting() {
     let Fixture { dir, store, id, engine, seen, server, .. } = fixture(0).await;
+    // Exercise replay of the inline CodeGraph skill in an indexed workspace.
+    let index = dir.path().join(".codegraph");
+    std::fs::create_dir(&index).unwrap();
+    std::fs::write(index.join("codegraph.db"), b"fixture").unwrap();
     compaction::compact(
         &engine,
         &store.db,
@@ -939,7 +943,7 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         "Available skills:",
         "# Skill: codegraph",
         "# Working environment",
-        "Today's date is ",
+        "The current date and time is ",
     ];
     assert_eq!(frozen.len(), headings.len());
     for (part, heading) in frozen.iter().zip(headings) {
@@ -965,6 +969,10 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
             .unwrap(),
     );
     let fork = reopened.fork(&id).unwrap();
+    // A fork has its own frozen host date; unlike the provider window it is
+    // not copied from the parent's session. Capture it before sending.
+    let fork_date = deepseek_code_core::prompt::date_for_session(&dir.path().join("data"), &fork);
+    let fork_date = json!({"type":"input_text", "text":fork_date});
     for (step, session) in [&id, &fork].into_iter().enumerate() {
         let history = reopened.model_history(session, &ApiFormat::OpenAI).unwrap();
         assert_eq!(history[0]["provider_content"]["items"], window());
@@ -998,7 +1006,7 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
             .map(|scope| memory.find(scope).unwrap());
         assert!(sections.is_sorted(), "{memory}");
         assert_eq!(memory.matches("<system-reminder>").count(), 1);
-        assert_eq!(parts[6], frozen[5]);
+        assert_eq!(&parts[6], if session == &id { &frozen[5] } else { &fork_date });
         assert_eq!(
             input[4],
             json!({"role":"user","content":[{"type":"input_text","text":"Continue"}]})
@@ -1295,7 +1303,7 @@ async fn context_search_hint_requires_persisted_compaction_without_host_provenan
     assert!(!fresh.contains(hint), "{fresh}");
     assert!(
         fresh.find("Tools you can load with ToolLoad").unwrap()
-            < fresh.find("Today's date is").unwrap(),
+            < fresh.find("The current date and time is").unwrap(),
         "the loadable tools reminder opens before the date: {fresh}"
     );
     let compacted_system = seen[1]["instructions"].as_str().unwrap();

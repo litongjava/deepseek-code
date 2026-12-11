@@ -1276,7 +1276,7 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
     let first = wire[0].1.as_str().unwrap();
     assert!(first.ends_with("Stored summary"), "{first}");
     assert!(first.contains("<system-reminder>\n# Working environment\n"), "{first}");
-    assert!(first.contains("<system-reminder>\nToday's date is "), "{first}");
+    assert!(first.contains("<system-reminder>\nThe current date and time is "), "{first}");
     assert_eq!(
         wire[1],
         (&json!("assistant"), &json!("legacy-marker retained reply"))

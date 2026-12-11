@@ -655,8 +655,8 @@ pub enum Commands {
     },
     /// Run a built-in read-only workspace tool (`glob`, `grep`, or `read`).
     Tool {
-        /// Tool name: glob, grep, or read.
-        #[arg(value_parser = ["glob", "grep", "read"])]
+        /// Tool name: glob, read, or rg.
+        #[arg(value_parser = ["glob", "read", "rg"])]
         name: String,
         /// Arguments forwarded to the tool (pass `--help` for tool-specific flags).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

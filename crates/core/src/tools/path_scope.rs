@@ -251,6 +251,7 @@ where
         .try_with(|approved| *approved)
         .unwrap_or_default();
     let mcp_ctx = super::brush_mcp::current();
+    let todo_ctx = super::brush_todo::task_context();
     async move {
         crate::foreground::SCOPE
             .scope(
@@ -267,7 +268,10 @@ where
                                     fetch,
                                     EXACT_WRITE.scope(
                                         exact,
-                                        super::brush_mcp::scope(mcp_ctx, future),
+                                        super::brush_mcp::scope(
+                                            mcp_ctx,
+                                            super::brush_todo::scope(todo_ctx, future),
+                                        ),
                                     ),
                                 ),
                             ),

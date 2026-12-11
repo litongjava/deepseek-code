@@ -561,6 +561,14 @@ impl Drop for ResponsesServer {
 }
 impl ResponsesServer {
     async fn start() -> Self {
+        Self::scripted(|step| match step {
+            1 => responses_tool_call("search-1", "ToolLoad", json!({"names":["brief"]})),
+            2 => responses_tool_call("summary-1", "brief", json!({"operation":"code_summary","code":"first\nsecond"})),
+            _ => responses_text(&format!("reply-{step}")),
+        }).await
+    }
+
+    async fn scripted(reply: fn(usize) -> String) -> Self {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = requests.clone();
         let app = Router::new().route(
@@ -576,11 +584,7 @@ impl ResponsesServer {
                         seen.push(body);
                         seen.len()
                     };
-                    let stream = match step {
-                        1 => responses_tool_call("search-1", "ToolLoad", json!({"names":["brief"]})),
-                        2 => responses_tool_call("summary-1", "brief", json!({"operation":"code_summary","code":"first\nsecond"})),
-                        _ => responses_text(&format!("reply-{step}")),
-                    };
+                    let stream = reply(step);
                     ([("content-type", "text/event-stream")], stream).into_response()
                 }
             }),
@@ -643,6 +647,10 @@ fn responses_tool_names(body: &Value) -> Vec<String> {
 /// The provider is declared in `config.json` because the `--base-url` override
 /// clears its built-in id, which the Responses transport needs.
 fn write_responses_provider(root: &Path, url: &str) {
+    write_responses_model(root, url, "fixture-model");
+}
+
+fn write_responses_model(root: &Path, url: &str, model: &str) {
     let paths = deepseek_code_core::runtime::RuntimePaths::new(root.join("data")).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     let mut config = deepseek_code_core::config::AppConfig::default();
@@ -651,7 +659,7 @@ fn write_responses_provider(root: &Path, url: &str) {
             "id":"responses-fixture","name":"Responses fixture","provider_type":"openai",
             "api_key":"fixture-only","base_url":url,"enabled":true,"is_default":true,
             "settings":{"builtinId":"openai"},"supports_web_search":false,
-            "models":[{"id":"fixture-model","name":"fixture-model","enabled":true,"api":"openai-responses","supports_vision":false,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
+            "models":[{"id":model,"name":model,"enabled":true,"api":"openai-responses","context_window":128000,"max_tokens":4096,"supports_vision":false,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
         }))
         .unwrap(),
     );
@@ -669,6 +677,11 @@ struct Client {
     /// Only captured when the test asserts the process's own diagnostics.
     stderr: Option<tokio::process::ChildStderr>,
 }
+
+fn fixture_cli() -> Command {
+    Command::new(std::env::var_os("CLAUDE_SDK_TEST_EXE").unwrap_or_else(|| env!("CARGO_BIN_EXE_dcl").into()))
+}
+
 impl Client {
     async fn frame(&mut self, kind: &str) -> Value {
         self.frame_with_timeout(kind, Duration::from_secs(10)).await
@@ -762,7 +775,7 @@ impl Client {
         browser: &str,
     ) -> Self {
         std::fs::write(root.join("fixture.txt"), "SDK_READ_SENTINEL").unwrap();
-        let mut command = Command::new(std::env::var_os("CLAUDE_SDK_TEST_EXE").unwrap_or_else(|| env!("CARGO_BIN_EXE_dcl").into()));
+        let mut command = fixture_cli();
         if let Some(directory) = directory {
             command.current_dir(directory);
         }
@@ -1104,7 +1117,7 @@ async fn sdk_question_answers_reach_model_and_history_without_rewriting_question
         ("answer", false),
         ("answer", true),
         ("changed", false),
-        ("deny", false),
+        ("deny_interrupt", false),
         ("interrupt", false),
         ("eof", false),
     ] {
@@ -1138,18 +1151,28 @@ async fn sdk_question_answers_reach_model_and_history_without_rewriting_question
         if outcome == "interrupt" {
             client.send(json!({"type":"control_request","request_id":"cancel-question","request":{"subtype":"interrupt"}})).await;
             client.frame("control_response").await;
+        } else if outcome == "deny_interrupt" {
+            client.send(json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":{"behavior":"deny","interrupt":true,"message":"Stop this run"}}})).await;
         } else {
             let mut updated = request["request"]["input"].clone();
             updated["answers"] = json!({"Which language?":"Rust 中文😀 and custom free text"});
             if outcome == "changed" {
                 updated["questions"][0]["question"] = json!("Injected replacement");
             }
-            client.send(json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":{"behavior":if outcome=="deny" {"deny"} else {"allow"},"updatedInput":updated}}})).await;
+            client.send(json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":{"behavior":"allow","updatedInput":updated}}})).await;
         }
         let result = client.result().await;
         assert_eq!(result["is_error"], outcome != "answer", "{result}");
         let (status, _) = client.finish().await;
         assert_eq!(status.success(), outcome == "answer");
+        if matches!(outcome, "interrupt" | "deny_interrupt") {
+            let rows = turn_rows(
+                &root.path().join("data"),
+                result["session_id"].as_str().unwrap(),
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, "cancelled", "{outcome}");
+        }
         let requests = server.fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), if outcome == "answer" { 2 } else { 1 });
         if outcome == "answer" {
@@ -1169,6 +1192,172 @@ async fn sdk_question_answers_reach_model_and_history_without_rewriting_question
                 .contains("Rust 中文😀 and custom free text"));
         }
     }
+}
+
+#[tokio::test]
+async fn sdk_unanswered_question_returns_a_tool_result_and_finishes() {
+    for (anthropic, can_answer) in [(false, true), (true, true), (false, false)] {
+        let server = Server::start(anthropic, Mode::Question).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut client = Client::start(
+            root.path(),
+            &server,
+            &["--permission-mode", "bypass", "--yolo"],
+        );
+        if !can_answer {
+            client
+                .send(initialize_request("init", json!({"canUseTool":false})))
+                .await;
+            assert_eq!(
+                client.frame("control_response").await["response"]["subtype"],
+                "success"
+            );
+        }
+        client.send(user("Ask my preference")).await;
+        if can_answer {
+            let request = client.frame("control_request").await;
+            assert_eq!(request["request"]["tool_name"], "AskUserQuestion");
+            client.send(json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":{"behavior":"deny","message":"No user attached"}}})).await;
+        }
+        let tool = client.frame("tool_result").await;
+        assert_eq!(tool["name"], "AskUserQuestion");
+        assert_eq!(tool["is_error"], false);
+        let output: Value = serde_json::from_str(tool["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["answers"], json!({}));
+        assert_eq!(output["requires_user_input"], false);
+        let result = client.result().await;
+        assert_eq!(result["is_error"], false, "{result}");
+        assert_eq!(result["result"], "reply-2");
+        assert_eq!(client.finish().await.0.code(), Some(0));
+        assert_unanswered_question_reached_model(&server);
+    }
+}
+
+#[tokio::test]
+async fn deep_confirmation_rule_reaches_print_and_sdk_hosts() {
+    // A question about a format triggers Deep reasoning without asking for a tool call.
+    let prompt = "Which output format should I use?";
+    for (sdk, can_answer, yolo) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let server = Server::start(false, Mode::Text).await;
+        let root = tempfile::tempdir().unwrap();
+        if sdk {
+            let mut client = Client::start(root.path(), &server, &["--permission-mode", "ask"]);
+            client
+                .send(initialize_request("init", json!({"canUseTool":can_answer})))
+                .await;
+            assert_eq!(
+                client.frame("control_response").await["response"]["subtype"],
+                "success"
+            );
+            client.send(user(prompt)).await;
+            assert_eq!(client.result().await["is_error"], false);
+            assert!(client.finish().await.0.success());
+        } else {
+            let mut cmd = fixture_cli();
+            cmd.current_dir(root.path())
+                .arg("--data-dir")
+                .arg(root.path().join("data"))
+                .args(["--base-url", &server.url, "--api-format", "openai"])
+                .args([
+                    "--model",
+                    "fixture-model",
+                    "--api-key-env",
+                    "DCL_FIXTURE_KEY",
+                ])
+                .env("DCL_FIXTURE_KEY", "fixture-only")
+                .stdin(Stdio::null());
+            if yolo {
+                cmd.arg("--yolo");
+            } else {
+                cmd.args(["--permission-mode", "ask"]);
+            }
+            let child = cmd.args(["--print", prompt]).kill_on_drop(true).output();
+            let output = tokio::time::timeout(Duration::from_secs(20), child)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let requests = server.fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let messages = requests[0]["messages"].to_string();
+        assert_eq!(
+            messages.matches("You are in deep reasoning mode.").count(),
+            1
+        );
+        assert_eq!(
+            messages.contains("MUST ask for user confirmation"),
+            can_answer
+        );
+        assert_eq!(
+            messages.contains("There is no confirmation step in this mode"),
+            !can_answer
+        );
+    }
+}
+
+#[tokio::test]
+async fn plain_print_unanswered_question_returns_a_tool_result_and_finishes() {
+    let server = Server::start(false, Mode::Question).await;
+    let root = tempfile::tempdir().unwrap();
+    let child = fixture_cli()
+        .current_dir(root.path())
+        .arg("--data-dir")
+        .arg(root.path().join("data"))
+        .args(["--base-url", &server.url, "--api-format", "openai"])
+        .args(["--model", "fixture-model", "--api-key-env", "DCL_FIXTURE_KEY"])
+        .args(["--print", "Ask my preference"])
+        .env("DCL_FIXTURE_KEY", "fixture-only")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(20), child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "reply-2");
+    assert_unanswered_question_reached_model(&server);
+}
+
+fn assert_unanswered_question_reached_model(server: &Server) {
+    let requests = server.fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(request_tool_names(&requests[0], server.fixture.anthropic)
+        .contains(&"AskUserQuestion".to_owned()));
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let result = if server.fixture.anthropic {
+        messages
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == "question-1")
+    } else {
+        messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "question-1")
+    }
+    .expect("result paired with the provider's question");
+    let content = result["content"].to_string();
+    let notices = content.matches("No one can answer questions in this run.").count();
+    assert_eq!(notices, 1, "{content}");
+    assert!(
+        content.contains("state your assumption in the final report"),
+        "{content}"
+    );
+    assert!(!content.contains("User has answered"), "{content}");
 }
 
 #[tokio::test]
@@ -2903,6 +3092,16 @@ async fn sdk_cli_requests_default_core_tools_and_loads_an_on_demand_one() {
         assert_eq!(schema["required"], json!(["names"]));
         assert_eq!(schema["properties"]["names"]["items"]["type"], "string");
         let first = request_tool_names(&requests[0], anthropic);
+        for request in requests.iter() {
+            let system = if anthropic {
+                &request["system"]
+            } else {
+                &request["messages"][0]["content"]
+            }
+            .to_string();
+            assert!(system.contains("Write to create and Read, then Edit to update"));
+            assert!(!system.contains("ApplyPatch"));
+        }
         // Exactly the built-in defaults, each once. MCP tools keep their own
         // loading rules and are not part of the switches.
         let mut core: Vec<_> = deepseek_code_core::services::customization::CORE_TOOLS
@@ -3037,6 +3236,41 @@ async fn sdk_cli_resumes_a_searched_tool_in_the_responses_protocol() {
     assert!(names.contains(&"brief".to_owned()), "restored: {names:?}");
     drop(requests);
     assert!(client.finish().await.0.success());
+}
+
+#[tokio::test]
+async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it() {
+    let root = tempfile::tempdir().unwrap();
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call("load", "ToolLoad", json!({"names":["ToolScript"]})),
+        2 => responses_tool_call("script", "ToolScript", json!({
+            "source":"return await tools.call('ApplyPatch', args);",
+            "args":{"patch":"*** Begin Patch\n*** Add File: nested.txt\n+from worker\n*** End Patch"}
+        })),
+        _ => responses_text("done"),
+    }).await;
+    write_responses_model(root.path(), &server.url, "gpt-4.1");
+    let mut client = Client::start_configured(root.path(), &[
+        "--provider", "responses-fixture", "--model", "gpt-4.1", "--permission-mode", "bypass",
+    ]);
+    client.send(user("Apply the patch from a script")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(responses_tool_names(&requests[0]).iter().any(|n| n == "ApplyPatch"));
+    assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "ToolScript"));
+    for request in requests.iter() {
+        let system = request["instructions"].as_str().unwrap();
+        assert!(
+            system.contains("ApplyPatch (Add File)") && system.contains("ApplyPatch (Update File)")
+        );
+        assert!(!system
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "Edit" | "Write")));
+    }
+    assert_eq!(std::fs::read(root.path().join("nested.txt")).unwrap(), b"from worker\n");
 }
 
 /// With both switches off the tool is neither discoverable nor callable.

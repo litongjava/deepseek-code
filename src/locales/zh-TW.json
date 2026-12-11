@@ -338,7 +338,9 @@
     "deleteFailed": "刪除任務失敗：{error}",
     "executeFailed": "執行任務失敗：{error}",
     "toggleFailed": "切換任務狀態失敗：{error}",
-    "desktopOnly": "排程任務由 DeepSeek Code 桌面版執行。請在桌面版中開啟此頁面來建立和管理。"
+    "desktopOnly": "排程任務由 DeepSeek Code 桌面版執行。請在桌面版中開啟此頁面來建立和管理。",
+    "nextRun": "下次運行：{time}",
+    "history": "運行記錄"
   },
   "settings": {
     "title": "設定",
@@ -375,7 +377,7 @@
     "selfHostedSubtitle": "使用自己的 API Key",
     "clawparrot": "Clawparrot",
     "clawparrotSubtitle": "使用託管 API 服務",
-    "apiKey": "API Key",
+    "apiKey": "API 金鑰",
     "apiEndpoint": "API 端點",
     "saveSettings": "儲存設定",
     "language": "語言",
@@ -970,7 +972,8 @@
     "terminal": "已儲存的手動終端 Shell",
     "environment": "環境變數",
     "settings": "設定",
-    "saved": "已儲存。新命令和終端將使用這些設定。"
+    "saved": "已儲存。新命令和終端將使用這些設定。",
+    "builtin": "內建"
   },
   "ocr": {
     "running": "本機 OCR",
@@ -1029,6 +1032,12 @@
     "configFile": "設定檔"
   },
   "providerSettings": {
+    "knownProviders": "已知第三方供應商",
+    "searchProviders": "依供應商名稱、ID 或主機名稱搜尋",
+    "catalogPage": "第 {page}/{total} 頁",
+    "catalogCached": "快取日期：{date}",
+    "catalogError": "無法載入供應商目錄。",
+    "catalogKeyHint": "請輸入 API 金鑰。此供應商的金鑰環境變數名稱為 {env}。",
     "codexCache": "Codex Responses — 快取重用 (openai-codex-responses)",
     "modelIdInvalid": "模型 ID 不可為空或重複",
     "inputTypeRequired": "每個模型至少選擇一種輸入類型",
@@ -1514,7 +1523,7 @@
     "tabSummary": "摘要",
     "tabPayload": "參數",
     "tabResult": "結果",
-    "tabSchema": "Schema",
+    "tabSchema": "結構定義",
     "tabTiming": "耗時",
     "tabSystemPrompt": "系統提示詞",
     "tabTools": "工具",
@@ -2997,7 +3006,7 @@
       "placeholder": "描述要交給智能體的任務",
       "analyzingComplexity": "正在分析任務複雜度…",
       "complexityScore": "複雜度：{score}/{max}",
-      "enterTask": "輸入要分析的任務",
+      "enterTask": "輸入任務，然後選擇「{action}」。",
       "analyzing": "正在分析…",
       "analyze": "分析並制定計畫",
       "resume": "繼續協作",
@@ -3143,5 +3152,23 @@
     },
     "webhookAddress": "Webhook 回呼位址",
     "webhookHint": "將此位址設為即時通訊平台的 Webhook 回呼位址，即可接收訊息。"
+  },
+  "legacyAgent": {
+    "title": "匯入舊版 CLI Agent 檔案",
+    "instructions": "為舊 AgentDefinition JSON 指定新的自訂 ID。舊模型與目錄保留作來源記錄；運行時使用你選擇的模型及已信任項目。未知工具會阻止導入。",
+    "path": "舊 Agent 檔案路徑",
+    "pathHint": "舊 JSON 檔案絕對路徑",
+    "id": "導入 Agent ID",
+    "idHint": "自訂 ID，例如 {example}",
+    "preview": "預覽舊 Agent",
+    "confirm": "確認導入舊 Agent",
+    "previewStatus": "預覽：{id}",
+    "doneStatus": "完成：{id}",
+    "skipped": "相同定義，跳過",
+    "tools": "允許工具：{tools}",
+    "none": "無",
+    "origin": "舊名：{name} · 用途：{purpose}",
+    "runtime": "舊模型：{model} · 舊目錄：{directory}",
+    "backup": "備份：{path}"
   }
 }

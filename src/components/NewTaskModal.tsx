@@ -1,19 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { X } from 'lucide-react';
-import { TaskInfo } from '../utils/tauriAPI';
+import type { CreateTaskRequest, TaskInfo } from '../utils/tauriAPI';
+import { getErrorMessage } from '../utils/errorHelpers';
 import { useI18n } from '../hooks/useI18n';
 
 interface NewTaskModalProps {
-  open: boolean;
   onClose: () => void;
-  onSave: (task: {
-    name: string;
-    description?: string;
-    cron_expression: string;
-    task_type: string;
-    task_config: string;
-    conversation_id?: string;
-  }) => void;
+  onSave: (task: CreateTaskRequest) => Promise<void>;
   initialTask?: TaskInfo;
 }
 
@@ -35,62 +28,54 @@ const TASK_TYPES = [
   { value: 'report', label: 'tasks.report' },
 ];
 
-export default function NewTaskModal({ open, onClose, onSave, initialTask }: NewTaskModalProps) {
+export default function NewTaskModal({ onClose, onSave, initialTask }: NewTaskModalProps) {
   const { t } = useI18n();
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [cronExpression, setCronExpression] = useState('');
-  const [taskType, setTaskType] = useState('prompt');
-  const [taskConfig, setTaskConfig] = useState('');
-  const [conversationId, setConversationId] = useState('');
+  const [name, setName] = useState(initialTask?.name ?? '');
+  const [description, setDescription] = useState(initialTask?.description ?? '');
+  const [cronExpression, setCronExpression] = useState(initialTask?.cron_expression ?? '');
+  const [taskType, setTaskType] = useState(initialTask?.task_type ?? 'prompt');
+  const [taskConfig, setTaskConfig] = useState(initialTask?.task_config ?? '');
+  const [conversationId, setConversationId] = useState(initialTask?.conversation_id ?? '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
-  useEffect(() => {
-    if (initialTask) {
-      setName(initialTask.name);
-      setDescription(initialTask.description || '');
-      setCronExpression(initialTask.cron_expression);
-      setTaskType(initialTask.task_type);
-      setTaskConfig(initialTask.task_config);
-      setConversationId(initialTask.conversation_id || '');
+  const handleSave = async () => {
+    if (saving || !name.trim() || !cronExpression.trim() || !taskConfig.trim()) return;
+    setSaving(true);
+    setError('');
+    try {
+      await onSave({
+        name: name.trim(),
+        description: description.trim() || undefined,
+        cron_expression: cronExpression.trim(),
+        task_type: taskType,
+        task_config: taskConfig.trim(),
+        conversation_id: conversationId.trim() || undefined,
+      });
+    } catch (e) {
+      setError(t(initialTask ? 'tasks.updateFailed' : 'tasks.createFailed', { error: getErrorMessage(e, t('common.error')) }));
+      setSaving(false);
     }
-  }, [initialTask, open]);
-
-  const handleSave = () => {
-    if (!name.trim() || !cronExpression.trim() || !taskConfig.trim()) return;
-    onSave({
-      name: name.trim(),
-      description: description.trim() || undefined,
-      cron_expression: cronExpression.trim(),
-      task_type: taskType,
-      task_config: taskConfig.trim(),
-      conversation_id: conversationId.trim() || undefined,
-    });
-    setName('');
-    setDescription('');
-    setCronExpression('');
-    setTaskType('prompt');
-    setTaskConfig('');
-    setConversationId('');
   };
-
-  if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/45 px-4">
-      <div className="w-full max-w-lg rounded-2xl bg-deepseek-input border border-deepseek-border shadow-2xl">
+      <div role="dialog" aria-modal="true" aria-labelledby="task-editor-title" className="w-full max-w-lg rounded-2xl bg-deepseek-input border border-deepseek-border shadow-2xl">
         <div className="flex items-center justify-between px-5 py-4 border-b border-deepseek-border">
-          <h3 className="text-[16px] font-semibold text-deepseek-text">
+          <h3 id="task-editor-title" className="text-[16px] font-semibold text-deepseek-text">
             {initialTask ? t('tasks.editTask') : t('tasks.newScheduledTask')}
           </h3>
           <button
             onClick={onClose}
+            aria-label={t('common.close')}
+            disabled={saving}
             className="p-1.5 rounded-lg hover:bg-deepseek-btn-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors"
           >
             <X size={18} />
           </button>
         </div>
 
-        <div className="px-5 py-4 space-y-4 max-h-[70vh] overflow-y-auto">
+        <fieldset disabled={saving} className="px-5 py-4 space-y-4 max-h-[70vh] overflow-y-auto">
           <div>
             <label className="block text-[12px] font-medium text-deepseek-textSecondary mb-1.5">
               {t('tasks.name')}
@@ -187,18 +172,20 @@ export default function NewTaskModal({ open, onClose, onSave, initialTask }: New
               className="w-full px-3 py-2 text-[13px] text-deepseek-text bg-deepseek-bg border border-deepseek-border rounded-lg outline-none focus:border-deepseek-accent transition-colors placeholder:text-deepseek-textSecondary/60"
             />
           </div>
-        </div>
+        </fieldset>
 
+        {error && <p role="alert" className="px-5 pb-3 text-[13px] text-red-600 dark:text-red-400">{error}</p>}
         <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-deepseek-border">
           <button
             onClick={onClose}
+            disabled={saving}
             className="px-4 py-2 text-[13px] font-medium text-deepseek-textSecondary hover:text-deepseek-text transition-colors rounded-lg hover:bg-deepseek-btn-hover"
           >
             {t('common.cancel')}
           </button>
           <button
             onClick={handleSave}
-            disabled={!name.trim() || !cronExpression.trim() || !taskConfig.trim()}
+            disabled={saving || !name.trim() || !cronExpression.trim() || !taskConfig.trim()}
             className="px-5 py-2 text-[13px] font-medium text-white bg-deepseek-accent rounded-lg hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
           >
             {initialTask ? t('tasks.saveChanges') : t('tasks.create')}

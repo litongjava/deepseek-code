@@ -108,6 +108,8 @@ pub struct JobSpec {
     pub data_dir: String,
     pub settings_path: String,
     pub loaded_tools: Vec<String>,
+    #[serde(default)]
+    pub edit_tool_profile: crate::services::customization::EditToolProfile,
     pub reasoning: ReasoningMode,
     pub permission_mode: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1010,6 +1012,7 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
         session_id: spec.session.clone(),
     })?
     .with_search_config_path(PathBuf::from(&spec.settings_path))
+    .with_edit_tool_profile(spec.edit_tool_profile)
     .with_permission_manager(permissions)
     .with_loaded_tools(spec.loaded_tools.iter().cloned());
     if let Some(allowed) = &spec.allowed_tools {
@@ -1667,6 +1670,7 @@ mod j1_tests {
             data_dir: directory.to_string_lossy().into_owned(),
             settings_path: directory.join("config.json").to_string_lossy().into_owned(),
             loaded_tools: Vec::new(),
+            edit_tool_profile: Default::default(),
             reasoning: ReasoningMode::Standard,
             permission_mode: "ask".into(),
             member_launch_rules: Default::default(),

@@ -40,6 +40,7 @@ fn collect_file_tool_paths(value: &Value, out: &mut Vec<String>) {
 }
 
 impl ToolLoopExecutor {
+    #[cfg(test)]
     pub(super) fn execute_tool_call_inner<'a>(
         &'a mut self,
         tool_name: &'a str,
@@ -47,18 +48,27 @@ impl ToolLoopExecutor {
         tool_use_id: &'a str,
         provider_id: &'a str,
     ) -> futures::future::BoxFuture<'a, CallStep> {
-        Box::pin(self.dispatch_tool_call(tool_name, tool_input, tool_use_id, provider_id))
+        Box::pin(async move {
+            self.dispatch_tool_call(tool_name, tool_input, tool_use_id, provider_id, &mut None)
+                .await
+        })
     }
 
-    async fn dispatch_tool_call(
+    pub(super) async fn dispatch_tool_call(
         &mut self,
         tool_name: &str,
         tool_input: &Value,
         _tool_use_id: &str,
         provider_id: &str,
+        body_start: &mut Option<std::time::Instant>,
     ) -> CallStep {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
+        }
+        // A batch has no single host for domain rules or dontAsk to evaluate.
+        // Its builtin checks all hard gates and permissions on each single input.
+        if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
+            return CallStep::Builtin(tool_input.clone(), false);
         }
         // Hard denials are enforced before any permission prompt. A pending
         // Super Agent plan approval, a Router edit, or an agent tool allowlist
@@ -148,6 +158,7 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
@@ -158,6 +169,7 @@ impl ToolLoopExecutor {
             }
         }
         if crate::super_agent::crp::handles(tool_name) {
+            *body_start = Some(std::time::Instant::now());
             // Authority is verified from durable records inside the tool, so a
             // stale or forged call is rejected even if it bypassed the schema.
             let output = match &self.super_agent {
@@ -184,12 +196,14 @@ impl ToolLoopExecutor {
                 .is_some_and(|pm| pm.get_mode() == crate::permissions::PermissionMode::PlanMode)
                 && matches!(tool_name, "Write" | "Edit"))
         {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_plan_document(tool_name, tool_input, _tool_use_id)
                     .await,
             );
         }
         if matches!(tool_name, "EnterPlanMode" | "ExitPlanMode") {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_plan_transition(tool_name, tool_input, _tool_use_id)
                     .await,
@@ -215,6 +229,7 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
@@ -222,6 +237,7 @@ impl ToolLoopExecutor {
             }
         }
         if tool_name == "team" && tool_input["operation"] == "run" {
+            *body_start = Some(std::time::Instant::now());
             let result = Box::pin(self.execute_team(tool_input)).await;
             let failed = result.is_err();
             let output = match result {
@@ -250,11 +266,13 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
                 PermissionResult::Granted => {}
             }
+            *body_start = Some(std::time::Instant::now());
             let result = if tool_name == "TeamSpawn" {
                 Box::pin(self.execute_team_spawn(tool_input)).await
             } else {
@@ -285,6 +303,7 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "ListAgents" {
+            *body_start = Some(std::time::Instant::now());
             let result = match (
                 self.search_config_path
                     .as_deref()
@@ -348,11 +367,13 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
                 PermissionResult::Granted => {}
             }
+            *body_start = Some(std::time::Instant::now());
             let result = match (
                 self.search_config_path
                     .as_deref()
@@ -423,6 +444,7 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "Agent" {
+            *body_start = Some(std::time::Instant::now());
             let normalized = if tool_name == "Agent" {
                 delegation::normalize_agent_input(
                     tool_input,
@@ -444,12 +466,14 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "AskUserQuestion" {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_ask_user_question(tool_input, _tool_use_id)
                     .await,
             );
         }
         if tool_name == "CompactContext" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<String> {
                 anyhow::ensure!(
                     self.compaction_requests_available(),
@@ -482,6 +506,7 @@ impl ToolLoopExecutor {
             ));
         }
         if tool_name == "Restart" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<String> {
                 anyhow::ensure!(
                     self.compaction_requests_available(),
@@ -505,6 +530,7 @@ impl ToolLoopExecutor {
             ));
         }
         if tool_name == "ProposeGoal" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<Value> {
                 anyhow::ensure!(self.goal_proposals_available(), "ProposeGoal is only available in an attached local main session outside plan mode");
                 crate::services::goal_proposals::propose(
@@ -550,12 +576,15 @@ impl ToolLoopExecutor {
                         _tool_use_id,
                         provider_id,
                         &message,
+                        body_start,
                     )
                     .await;
             }
             PermissionResult::Granted => {}
         }
 
+        // Inline handlers below run here, not in the later builtin batch.
+        *body_start = Some(std::time::Instant::now());
         if crate::tools::toolscript::is_toolscript(tool_name) {
             return CallStep::Finished(
                 self.execute_toolscript_tool(tool_input, _tool_use_id).await,
@@ -935,6 +964,18 @@ impl ToolLoopExecutor {
         let key = self.file_key(file_path);
         let store = self.file_state_store();
         self.file_state.record(&key, store.as_deref());
+    }
+
+    pub(super) fn forget_codegraph_view(&self, file_path: &str) {
+        self.file_state.views.forget(&self.file_key(file_path));
+    }
+
+    pub(super) fn record_codegraph_view(&self, project: &std::path::Path, preview: &str) {
+        let root = project
+            .ancestors()
+            .find(|path| path.join(".codegraph").is_dir())
+            .unwrap_or(project);
+        self.file_state.views.record(root, preview);
     }
 
     pub(super) fn record_codegraph_result(&mut self, name: &str, input: &Value, output: &str, failed: bool) {

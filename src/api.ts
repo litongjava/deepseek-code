@@ -1235,6 +1235,17 @@ export async function deleteProvider(id: string): Promise<void> {
 export async function fetchProviderModels(id: string): Promise<ProviderModel[]> {
   return (await providerRequest(`/providers/${encodeURIComponent(id)}/fetch-models`, 'POST')).models;
 }
+export interface ThirdPartyProvider {
+  id: string; name: string; base_url: string; key_env: string | null;
+  protocol: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
+  models: { id: string; name: string; context: number | null; max_output: number | null; input_image: boolean }[];
+}
+export interface ThirdPartyCatalog {
+  providers: ThirdPartyProvider[]; stale: boolean; fetched_at: number;
+}
+export function getThirdPartyProviders(refresh = false): Promise<ThirdPartyCatalog> {
+  return providerRequest(`/providers/third-party?refresh=${refresh ? 1 : 0}`);
+}
 export async function getProviderModels(): Promise<Array<ProviderModel & { providerId: string; providerName: string }>> {
   return (await providerRequest('/providers/models')).models || [];
 }

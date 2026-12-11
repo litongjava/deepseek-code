@@ -729,6 +729,41 @@ fn is_sleep_duration_arg(arg: &str) -> bool {
     seen_digit
 }
 
+/// Resolve a single explore in the shell's reported working directory. Avoid
+/// guessing when a later cd or a second explore makes attribution ambiguous.
+pub(super) fn codegraph_explore_project(
+    command: &str,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut project = None;
+    for words in split_shell_segments(command) {
+        if project.is_some()
+            && words
+                .first()
+                .is_some_and(|w| matches!(w.as_str(), "cd" | "pushd" | "popd"))
+        {
+            return None;
+        }
+        if !matches!(words.as_slice(), [exe, sub, ..] if exe == "codegraph" && sub == "explore") {
+            continue;
+        }
+        if project.is_some() {
+            return None;
+        }
+        let mut args = words[2..].iter();
+        let mut path = cwd.to_owned();
+        while let Some(arg) = args.next() {
+            if matches!(arg.as_str(), "--path" | "-p") {
+                path = cwd.join(args.next()?);
+            } else if let Some(value) = arg.strip_prefix("--path=") {
+                path = cwd.join(value);
+            }
+        }
+        project = Some(path);
+    }
+    project
+}
+
 fn split_shell_segments(command: &str) -> Vec<Vec<String>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut current_segment: Vec<String> = Vec::new();

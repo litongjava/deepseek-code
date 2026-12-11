@@ -87,8 +87,14 @@ impl ToolLoopExecutor {
                 continue;
             }
             match self.ask_one_question(question, tool_use_id).await {
-                Ok(answer) => {
+                Ok(Some(answer)) => {
                     answers.insert(text, json!(answer));
+                }
+                Ok(None) => {
+                    let result = json!({"type":"ask_user_question", "answers":answers,
+                        "content":"No one can answer questions in this run. Decide within the task's instructions and state your assumption in the final report.",
+                        "requires_user_input":false});
+                    return (tool_input.clone(), result.to_string(), false);
                 }
                 Err(reason) => {
                     let result = json!({"type":"ask_user_question","answers":answers,"content":reason,"is_error":true});
@@ -118,7 +124,10 @@ impl ToolLoopExecutor {
         &mut self,
         question: Value,
         tool_use_id: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
+        if !self.permission_host_available {
+            return Ok(None);
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let text = question["question"].as_str().unwrap_or_default().to_owned();
         let options: Vec<String> = question["options"]
@@ -159,11 +168,7 @@ impl ToolLoopExecutor {
             })
             .await;
         match self.wait_for_user_answer(rx).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => {
-                self.answer_waiters.lock().await.remove(&request_id);
-                Err("User did not respond".into())
-            }
+            Ok(answer) => Ok(answer.ok()),
             Err(_) => {
                 self.answer_waiters.lock().await.remove(&request_id);
                 Err("User response timed out (300s)".into())

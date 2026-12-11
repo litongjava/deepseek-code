@@ -746,7 +746,7 @@ async fn native_responses_mid_turn_auto_compact_uses_responses_compact_and_conti
         assert_main_request_rules(body, &body["instructions"], false);
     }
     for (i, (path, _, body)) in calls.iter().enumerate() {
-        for marker in ["# Working environment", "Today's date is", "Inspect evidence.txt and summarize findings"] {
+        for marker in ["# Working environment", "The current date and time is", "Inspect evidence.txt and summarize findings"] {
             let user = body["input"].as_array().unwrap().iter().filter(|m| m["role"] == "user")
                 .map(|m| m["content"].to_string().matches(marker).count()).sum::<usize>();
             let system = body["instructions"].to_string().matches(marker).count();

@@ -228,6 +228,62 @@ fn wait_for_main(events: std::sync::mpsc::Receiver<MainEvent>) -> std::process::
     }
 }
 
+async fn startup_enabled_mcp_ids(paths: &RuntimePaths, session: &session::Session) -> Vec<String> {
+    use deepseek_code_core::mcp::states::{self as mcp_states, McpState};
+    let Ok((servers, _)) = session.mcp_servers_snapshot().await else {
+        return Vec::new();
+    };
+    let stored = mcp_states::load(&paths.data_dir);
+    let mut ids: Vec<String> = servers
+        .into_iter()
+        .filter(|server| !mcp_menu::untouched_preset(server))
+        .filter(|server| mcp_states::shown(&stored, &server.id, server.enabled) != McpState::Off)
+        .map(|server| server.id)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn startup_loaded_skill_names(paths: &RuntimePaths, session: &session::Session) -> Vec<String> {
+    use deepseek_code_core::skills::states::{self as skill_states, SkillState};
+    let _ = deepseek_code_core::skills::SkillsManager::with_path(paths.data_dir.join("skills"))
+        .ensure_installed();
+    let mut commands =
+        deepseek_code_core::skills::discovery::discover(&paths.data_dir, &session.workspace)
+            .unwrap_or_default();
+    if let Ok(context) = services::context(paths) {
+        if let Ok(plugin_skills) = deepseek_code_core::services::plugins::skill_commands_for_workspace(
+            &context,
+            Some(&session.workspace),
+        ) {
+            commands.extend(plugin_skills);
+        }
+    }
+    let states = skill_states::load(&paths.data_dir);
+    let active_mode = deepseek_code_core::modes::active_mode_for_workspace(
+        &paths.data_dir,
+        Some(&session.workspace),
+    );
+    let bundled = deepseek_code_core::skills::discovery::bundled_dir(&paths.data_dir);
+    let mut names: Vec<String> = commands
+        .into_iter()
+        .filter(|(name, cmd)| {
+            let is_bundled = cmd.path.starts_with(&bundled);
+            deepseek_code_core::modes::effective_skill_state(
+                &active_mode,
+                &states,
+                name,
+                is_bundled,
+            ) != SkillState::Off
+        })
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn forward_exit(code: i32) -> Result<()> {
     MAIN_EVENTS.try_with(|events| events.send(MainEvent::ExitCode(code))).context("Missing frontend exit owner")??;
     Ok(())
@@ -1549,6 +1605,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
             terminal::style::configure(&display.theme, &display.color);
             if std::env::var_os(remote_host::HANDOFF_ENV).is_none() {
                 let banner = terminal::banner(&session.binding_state().model, &session.workspace);
+                let enabled_mcps = startup_enabled_mcp_ids(&paths, &session).await;
+                let loaded_skills = startup_loaded_skill_names(&paths, &session);
+                let loaded_summary = terminal::startup_loaded_summary(
+                    &enabled_mcps,
+                    &loaded_skills,
+                    terminal::size().0 as usize,
+                );
                 let search_reminder = terminal::startup_reminder(
                     &deepseek_code_core::config::ConfigManager::new(paths.data_dir.clone())
                         .get_config()
@@ -1559,8 +1622,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     ),
                 );
                 let welcome = match search_reminder {
-                    Some(reminder) => format!("{banner}\n{reminder}"),
-                    None => banner,
+                    Some(reminder) => format!("{banner}\n{loaded_summary}\n{reminder}"),
+                    None => format!("{banner}\n{loaded_summary}"),
                 };
                 eprintln!("{welcome}");
                 if resumed.is_none() {

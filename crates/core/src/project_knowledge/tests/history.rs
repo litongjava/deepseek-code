@@ -136,7 +136,9 @@ fn render_budgets_keep_whole_lines_or_replace_entire_card_index() {
     write(p, &format!("{DIRECTORY}/route.md"), card("route", "abcd"));
     let s = scan(p);
     let text = render(None, &s.cards);
-    assert!(text.contains("No overview exists yet.\n- .agents/knowledge/route.md | When changing routes [stale: unknown base]"));
+    assert!(text.contains(
+        "After exploring, create .agents/knowledge/OVERVIEW.md in the user's language using the topics above.\n- .agents/knowledge/route.md | When changing routes [stale: unknown base]"
+    ));
     assert!(!text.contains("private card body"));
     for i in 0..80 {
         write(

@@ -10,6 +10,7 @@ mod tests;
 use crate::{db::session_store::GlobalSetting, project_records::visit, services::ServiceContext};
 pub use git::busy_areas;
 pub(crate) use hints::CardHints;
+pub(crate) use render::render_with_editors;
 pub use render::{render, render_report, Rendered, PROJECT_KNOWLEDGE_LEAD_IN};
 pub use stale::{card_staleness, Stale};
 use std::path::{Path, PathBuf};
@@ -153,7 +154,7 @@ pub fn enabled(context: &ServiceContext) -> bool {
         .global_setting(GlobalSetting::MachinePreference(SETTING))
         .ok()
         .flatten()
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 pub fn set_enabled(context: &ServiceContext, enabled: bool) -> anyhow::Result<()> {

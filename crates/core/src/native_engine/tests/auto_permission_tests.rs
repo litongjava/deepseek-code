@@ -10,7 +10,7 @@ fn response(decision: &str) -> Value {
     json!({"id":"classifier","object":"chat.completion","created":0,"model":"classifier","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":json!({"decision":decision,"reason_code":if decision=="allow"{"authorized"}else{"outside_scope"}}).to_string()}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}})
 }
 
-fn executor(
+pub(super) fn executor(
     root: &std::path::Path,
     endpoint: &str,
 ) -> (

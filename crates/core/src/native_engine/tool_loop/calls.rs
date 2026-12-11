@@ -1,5 +1,12 @@
 //! One batch of tool calls: scheduling, preparation, completion and the text kept for the model.
 use super::*;
+use std::time::Instant;
+
+async fn timed<T>(run: impl std::future::Future<Output = T>) -> (T, Duration) {
+    let start = Instant::now();
+    let result = run.await;
+    (result, start.elapsed())
+}
 
 /// Consecutive concurrency-safe calls form one batch; any other call is a batch of its own.
 pub(super) fn tool_batches(calls: &[PendingToolCall]) -> Vec<&[PendingToolCall]> {
@@ -55,7 +62,7 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
     ) -> (Value, String, bool) {
-        self.execute_tool_call_with(name, input, id, id).await
+        self.execute_tool_call_with(name, input, id, id).await.0
     }
 
     /// `id` is the occurrence identity used by events, persistence, hooks and
@@ -67,10 +74,11 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
         provider_id: &str,
-    ) -> (Value, String, bool) {
+    ) -> ((Value, String, bool), Duration) {
         let prepared = Box::pin(self.prepare_tool_call_with(name, input, id, provider_id)).await;
-        let ran = match prepared.step {
+        let (ran, elapsed) = match prepared.step {
             CallStep::Builtin(input, _) if name == "CrpRunTest" => {
+                let start = Instant::now();
                 let result = match self.super_agent.clone() {
                     Some(runtime) => {
                         crate::super_agent::tester::submission::run(&runtime, self, input.clone())
@@ -80,20 +88,25 @@ impl ToolLoopExecutor {
                 };
                 let failed = result.is_err();
                 (
-                    input,
-                    result
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|e| format!("Error: {e:#}")),
-                    failed,
+                    (
+                        input,
+                        result
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|e| format!("Error: {e:#}")),
+                        failed,
+                    ),
+                    start.elapsed(),
                 )
             }
-            CallStep::Finished(result) => result,
+            CallStep::Finished(result) => (result, prepared.inline_duration),
             CallStep::Builtin(input, approved) => {
                 self.run_prepared_builtin(name, &input, id, approved).await
             }
         };
-        self.complete_tool_call_with(name, id, prepared.pre_contexts, ran)
-            .await
+        let result = self
+            .complete_tool_call_with(name, id, prepared.pre_contexts, ran)
+            .await;
+        (result, elapsed)
     }
 
     /// Runs a call the host decided on, such as a bundled skill that drives
@@ -146,15 +159,11 @@ impl ToolLoopExecutor {
         if calls.len() < 2 || calls.iter().any(|call| call.name == "CrpRunTest") {
             let mut results = Vec::new();
             for call in calls {
-                results.push(
-                    self.execute_tool_call_with(
-                        &call.name,
-                        &call.input,
-                        &call.id,
-                        &call.provider_id,
-                    )
-                    .await,
-                );
+                let (result, elapsed) = self
+                    .execute_tool_call_with(&call.name, &call.input, &call.id, &call.provider_id)
+                    .await;
+                self.emit_tool_body_duration(&call.id, elapsed).await;
+                results.push(result);
             }
             if let Some(guard) = turn_cwd_guard {
                 guard.commit();
@@ -181,11 +190,7 @@ impl ToolLoopExecutor {
                 let CallStep::Builtin(input, approved) = &prepared.step else {
                     return None;
                 };
-                let start = std::time::Instant::now();
-                let result = executor
-                    .run_builtin(&call.name, input, &call.id, cwd, *approved)
-                    .await;
-                Some((result, start.elapsed()))
+                Some(timed(executor.run_builtin(&call.name, input, &call.id, cwd, *approved)).await)
             });
         }
         let runs: Vec<_> = futures::stream::iter(pending)
@@ -194,22 +199,16 @@ impl ToolLoopExecutor {
             .await;
         let mut results = Vec::with_capacity(calls.len());
         for ((call, prepared), run) in calls.iter().zip(prepared).zip(runs) {
-            let ran = match (prepared.step, run) {
-                (CallStep::Finished(result), _) => result,
+            let (ran, elapsed) = match (prepared.step, run) {
+                (CallStep::Finished(result), _) => (result, prepared.inline_duration),
                 (CallStep::Builtin(input, _), Some((result, elapsed))) => {
-                    let _ = self
-                        .event_tx
-                        .send(EngineEvent::ToolBodyDuration {
-                            tool_use_id: call.id.clone(),
-                            duration_ms: elapsed.as_millis() as u64,
-                        })
-                        .await;
                     let (output, failed) =
                         self.finish_builtin(&call.name, &input, &call.id, result);
-                    (input, output, failed)
+                    ((input, output, failed), elapsed)
                 }
                 (CallStep::Builtin(_, _), None) => unreachable!("every prepared builtin ran"),
             };
+            self.emit_tool_body_duration(&call.id, elapsed).await;
             results.push(
                 self.complete_tool_call_with(&call.name, &call.id, prepared.pre_contexts, ran)
                     .await,
@@ -221,17 +220,27 @@ impl ToolLoopExecutor {
         results
     }
 
+    async fn emit_tool_body_duration(&self, id: &str, elapsed: Duration) {
+        let _ = self
+            .event_tx
+            .send(EngineEvent::ToolBodyDuration {
+                tool_use_id: id.to_owned(),
+                duration_ms: elapsed.as_millis() as u64,
+            })
+            .await;
+    }
+
     pub(super) async fn run_prepared_builtin(
         &mut self,
         name: &str,
         input: &Value,
         id: &str,
         approved: bool,
-    ) -> (Value, String, bool) {
+    ) -> ((Value, String, bool), Duration) {
         let cwd = self.get_workspace_cwd().to_owned();
-        let result = self.run_builtin(name, input, id, &cwd, approved).await;
+        let (result, elapsed) = timed(self.run_builtin(name, input, id, &cwd, approved)).await;
         let (output, failed) = self.finish_builtin(name, input, id, result);
-        (input.clone(), output, failed)
+        ((input.clone(), output, failed), elapsed)
     }
 
     /// Runs one ToolScript job through its durable owner.
@@ -317,6 +326,7 @@ impl ToolLoopExecutor {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             loaded_tools: self.loaded_tools.iter().cloned().collect(),
+            edit_tool_profile: self.edit_tool_profile,
             reasoning: self.reasoning_mode.clone(),
             permission_mode: crate::services::session_permission_mode::name(mode).to_owned(),
             member_launch_rules: self
@@ -404,8 +414,9 @@ impl ToolLoopExecutor {
     /// Whether a call only reads, so it may run alongside neighbouring calls.
     pub(super) fn is_concurrency_safe(&self, name: &str, input: &Value) -> bool {
         match name {
-            // An HTTP call may prompt after its HTTPS upgrade attempt.
-            "WebFetch" => !is_http_fetch_input(input),
+            // A batch can ask between entries (including HTTPS domain rules).
+            // Isolate such calls; approved pages still overlap internally.
+            "WebFetch" => !is_http_fetch_input(input) && !self.batch_may_prompt(input),
             "Read" | "Glob" | "Grep" | "ListDir" | "WebSearch" | "ToolLoad" => true,
             "Codex" | "ClaudeCode" | "DeepSeekCode" => {
                 input["mode"].as_str().is_none_or(|mode| mode == "read-only")
@@ -438,6 +449,7 @@ impl ToolLoopExecutor {
         let finished = |input: Value, output: String| PreparedCall {
             pre_contexts: None,
             step: CallStep::Finished((input, output, true)),
+            inline_duration: Duration::ZERO,
         };
         // The retired duplicate plan entry fails before hooks, permission
         // prompts or dispatch, even if stale settings still enable it.
@@ -459,6 +471,13 @@ impl ToolLoopExecutor {
             return finished(input.clone(), format!("Permission denied: {error:#}"));
         }
         self.sync_parent_permission_mode();
+        if let Some(cwd) = &self.fallback_cwd {
+            if !crate::tools::is_shell_cwd_allowed(std::path::Path::new(cwd), &self.workspace_cwd) {
+                return finished(input.clone(), format!(
+                    "The fallback directory {cwd} is outside the session's allowed directories. Tool not executed."
+                ));
+            }
+        }
         self.mcp_outputs.remove(id);
         if let Err(error) = self.ensure_permission_continuation() {
             return finished(input.clone(), error.to_string());
@@ -468,10 +487,13 @@ impl ToolLoopExecutor {
         }
         use crate::services::tool_hooks::HookEvent;
         let Some(hooks) = self.hooks.clone() else {
-            let step = Box::pin(self.execute_tool_call_inner(name, input, id, provider_id)).await;
+            let mut start = None;
+            let step =
+                Box::pin(self.dispatch_tool_call(name, input, id, provider_id, &mut start)).await;
             return PreparedCall {
                 pre_contexts: None,
                 step,
+                inline_duration: start.map_or(Duration::ZERO, |s| s.elapsed()),
             };
         };
         let session = self.conv_id.clone().unwrap_or_else(|| "unknown".into());
@@ -557,7 +579,10 @@ impl ToolLoopExecutor {
             }
         }
         // Updated arguments pass through the complete normal permission path.
-        let step = Box::pin(self.execute_tool_call_inner(name, &input, id, provider_id)).await;
+        let mut start = None;
+        let step =
+            Box::pin(self.dispatch_tool_call(name, &input, id, provider_id, &mut start)).await;
+        let inline_duration = start.map_or(Duration::ZERO, |s| s.elapsed());
         self.approved_call = None;
         for warning in pre.warnings {
             tracing::warn!("PreToolUse hook: {warning}");
@@ -570,6 +595,7 @@ impl ToolLoopExecutor {
         PreparedCall {
             pre_contexts: Some(pre_contexts),
             step,
+            inline_duration,
         }
     }
 
@@ -736,19 +762,37 @@ impl ToolLoopExecutor {
         } else {
             self.unsaved_override(&call.name, output, Some(&call.id))
         };
-        if let Some(text) = view {
+        let text = if let Some(text) = view {
             self.projected_results
                 .record(&call.provider_id, &Value::String(text.clone()));
-            Ok(text)
+            text
         } else {
-            Ok(self.ordinary_preview(&call.name, output, Some(&call.id)))
+            self.ordinary_preview(&call.name, output, Some(&call.id))
+        };
+        if !failed && is_foreground_bash_call(&call.name, input) && text.contains("**Source Code**")
+        {
+            if let Some(command) = input["command"].as_str() {
+                let raw = serde_json::from_str::<Value>(output).ok();
+                let dir = raw
+                    .as_ref()
+                    .and_then(|v| v["cwd"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.shell_result_cwd());
+                if let Some(project) =
+                    codegraph_explore_project(command, std::path::Path::new(&dir))
+                {
+                    self.record_codegraph_view(&project, &text);
+                }
+            }
         }
+        Ok(text)
     }
 
     pub(super) fn finish_mcp_output(
         &mut self,
         id: &str,
         name: &str,
+        input: &Value,
         display: &str,
         failed: bool,
         content: Option<McpOutput>,
@@ -796,6 +840,11 @@ impl ToolLoopExecutor {
                 })?;
         }
         content.content = model;
+        if !failed && name == "mcp__codegraph__codegraph_explore" {
+            let project = std::path::Path::new(&self.workspace_cwd)
+                .join(input["projectPath"].as_str().unwrap_or(""));
+            self.record_codegraph_view(&project, &content.openai_text());
+        }
         Ok(Some(content))
     }
 
@@ -809,7 +858,16 @@ impl ToolLoopExecutor {
     ) -> (String, bool) {
         let mut value = match result {
             Ok(value) => value,
-            Err(error) => return (format!("Error: {}", error), true),
+            Err(error) => {
+                let error = error.to_string();
+                let mut output = format!("Error: {error}");
+                if tool_name == "Bash" {
+                    self.bash_coaching.append_missing_command_notice(
+                        &error, self.file_state.session.as_ref(), &mut output,
+                    );
+                }
+                return (output, true);
+            }
         };
         if tool_name == "Browser" {
             if let Value::String(text) = value {
@@ -820,6 +878,13 @@ impl ToolLoopExecutor {
             tool_name,
             "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
         ) {
+            if tool_name == "Read" {
+                self.file_state.views.annotate(
+                    std::path::Path::new(&self.workspace_cwd),
+                    tool_input,
+                    &mut value,
+                );
+            }
             if tool_name == "Read" && tool_input.get("files").is_some_and(Value::is_array) {
                 if self.file_state.session.is_none() {
                     if let Some(entries) = value.get("files").and_then(Value::as_array) {
@@ -839,10 +904,19 @@ impl ToolLoopExecutor {
                 if tool_name != "Read" || self.file_state.session.is_none() {
                     self.record_seen_file(file_path);
                 }
+                if tool_name != "Read" {
+                    self.forget_codegraph_view(file_path);
+                }
             }
         } else if tool_name == "ApplyPatch" && value["success"].as_bool() == Some(true) {
             if let Some(applied) = value.get("applied").and_then(Value::as_array) {
                 for entry in applied {
+                    for path in [entry["path"].as_str(), entry["destination"].as_str()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.forget_codegraph_view(path);
+                    }
                     if entry["action"].as_str() == Some("deleted") {
                         continue;
                     }

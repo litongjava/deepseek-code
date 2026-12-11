@@ -4664,6 +4664,42 @@ mod tests {
         );
         session.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn config_fetch_playwright_toggles_and_persists_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut session = config_test_session(&paths).await;
+        let mut input = answers(&[]);
+
+        assert!(
+            deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        handle("/config fetch-playwright off", &paths, &mut session, &mut input)
+            .await
+            .unwrap();
+        assert!(
+            !deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        handle("/config fetch-playwright on", &paths, &mut session, &mut input)
+            .await
+            .unwrap();
+        assert!(
+            deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        assert!(
+            handle("/config fetch-playwright maybe", &paths, &mut session, &mut input)
+                .await
+                .is_err()
+        );
+        session.close().await.unwrap();
+    }
 }
 
 fn memory_status(paths: &RuntimePaths, session: &str, scope: Option<&str>) -> Result<String> {
@@ -4749,6 +4785,7 @@ async fn settings_menu(
                 "compact-min",
                 "search",
                 "fetch-proxy",
+                "fetch-playwright",
                 "shell",
                 assistant_name::KEY,
                 "memory",
@@ -4757,7 +4794,7 @@ async fn settings_menu(
             "Unknown setting"
         );
         let value = if value.trim().is_empty()
-            && !matches!(setting, "provider" | "model" | "search" | "fetch-proxy" | "shell" | "memory" | assistant_name::KEY)
+            && !matches!(setting, "provider" | "model" | "search" | "fetch-proxy" | "fetch-playwright" | "shell" | "memory" | assistant_name::KEY)
         {
             ask(
                 input,
@@ -4799,6 +4836,21 @@ async fn settings_menu(
             search_config(&value, paths, input).await?;
         } else if setting == "fetch-proxy" {
             fetch_proxy(&value, paths, input).await?;
+        } else if setting == "fetch-playwright" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                let enabled = deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)?
+                    .effective_playwright_fallback();
+                command_eprintln!("WebFetch Playwright fallback: {}", if enabled { "on" } else { "off" });
+            } else {
+                let enabled = match trimmed.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => bail!("Usage: /config fetch-playwright [on|off]"),
+                };
+                deepseek_code_core::config::web_fetch::set_playwright_fallback(&paths.data_dir, enabled)?;
+                command_eprintln!("WebFetch Playwright fallback: {}", if enabled { "on" } else { "off" });
+            }
         } else if setting == "shell" {
             configure_shell(&value, paths, input).await?;
         } else if setting == "statusline" {

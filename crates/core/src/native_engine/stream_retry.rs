@@ -2,17 +2,64 @@
 use super::request_identity::RequestIdentity;
 use crate::performance::{AttemptBudget, AttemptCounter, RequestFailure};
 use anyhow::Result;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use serde_json::Value;
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 /// Maximum idle time allowed between consecutive chunks once a response stream
 /// has started emitting content. Prevents hanging for 5+ minutes when an
 /// upstream proxy stalls before sending the terminal completion event.
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[cfg(test)]
+tokio::task_local! { static TEST_STREAM_IDLE: Duration; }
+
+fn stream_idle() -> Duration {
+    #[cfg(test)]
+    if let Ok(idle) = TEST_STREAM_IDLE.try_with(|idle| *idle) {
+        return idle;
+    }
+    STREAM_CHUNK_IDLE_TIMEOUT
+}
+
 /// One decoded response stream, already normalized to SSE text.
 pub(super) type DecodedStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
+
+/// Per-attempt read guard. The retry layer arms it when content is exposed;
+/// the decoder can then consume any number of body chunks without yielding SSE.
+#[derive(Clone, Default)]
+pub(super) struct BodyIdle(Arc<AtomicBool>);
+
+impl BodyIdle {
+    pub(super) fn bytes(
+        self,
+        response: reqwest::Response,
+    ) -> impl Stream<Item = Result<bytes::Bytes>> {
+        async_stream::try_stream! {
+            let mut bytes = response.bytes_stream().try_filter(|b| futures::future::ready(!b.is_empty()));
+            let idle = stream_idle();
+            loop {
+                let read = bytes.try_next();
+                let next = if self.0.load(Ordering::Relaxed) {
+                    tokio::time::timeout(idle, read).await
+                        .map_err(|_| RequestFailure::stream_idle_timeout(idle, None, None, true))??
+                } else {
+                    read.await?
+                };
+                let Some(part) = next else { break; };
+                yield part;
+            }
+        }
+    }
+}
 
 /// One HTTP attempt. The future owns everything it needs, so an opener can be
 /// invoked again without borrowing its closure across an await.
@@ -23,22 +70,15 @@ pub(super) type OpenFuture = Pin<Box<dyn Future<Output = Result<reqwest::Respons
 /// structured failure keeps its real classification and cause.
 #[derive(Debug)]
 pub(super) struct NoReplay {
-    error: reqwest::Error,
+    error: anyhow::Error,
     /// The decoder had already seen the provider's terminal marker.
     terminal: bool,
 }
 
 impl NoReplay {
-    pub(super) fn new(error: reqwest::Error) -> Self {
-        Self {
-            error,
-            terminal: false,
-        }
-    }
-
     /// The body stopped after the decoder latched the provider's terminal
     /// marker. The observation is independent of the timeout classification.
-    pub(super) fn with_terminal_marker(error: reqwest::Error, terminal: bool) -> Self {
+    pub(super) fn with_terminal_marker(error: anyhow::Error, terminal: bool) -> Self {
         Self { error, terminal }
     }
 
@@ -55,7 +95,7 @@ impl std::fmt::Display for NoReplay {
 
 impl std::error::Error for NoReplay {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
+        Some(self.error.as_ref())
     }
 }
 
@@ -172,7 +212,7 @@ pub(super) async fn attempts<O, D>(
 ) -> Result<(DecodedStream, AttemptCounter)>
 where
     O: FnMut(&RequestIdentity) -> OpenFuture + Send + 'static,
-    D: Fn(reqwest::Response) -> DecodedStream + Send + 'static,
+    D: Fn(reqwest::Response, BodyIdle) -> DecodedStream + Send + 'static,
 {
     attempts_with_budget(identity, open, decode, AttemptBudget::configured()).await
 }
@@ -191,7 +231,7 @@ pub(super) async fn attempts_with_budget<O, D>(
 ) -> Result<(DecodedStream, AttemptCounter)>
 where
     O: FnMut(&RequestIdentity) -> OpenFuture + Send + 'static,
-    D: Fn(reqwest::Response) -> DecodedStream + Send + 'static,
+    D: Fn(reqwest::Response, BodyIdle) -> DecodedStream + Send + 'static,
 {
     budget.id = identity.id().to_owned();
     let attempts = AttemptCounter::default();
@@ -203,33 +243,14 @@ where
         for attempt in 0..total {
             let response = next.take().expect("attempt response");
             let target_url = Some(crate::performance::sanitize_url(response.url()));
-            let stream = decode(response);
+            let idle = BodyIdle::default();
+            let stream = decode(response, idle.clone());
             futures::pin_mut!(stream);
             let mut pending = String::new();
             let mut unparsed = String::new();
             let mut exposed = false;
             let mut failure = None;
-            loop {
-                let next_chunk = if exposed {
-                    match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()).await {
-                        Ok(item) => item,
-                        Err(_) => {
-                            let detail = RequestFailure::stream_idle_timeout(
-                                STREAM_CHUNK_IDLE_TIMEOUT,
-                                Some(budget.used()),
-                                attempts.status(),
-                                true,
-                            );
-                            failure = Some(anyhow::Error::new(detail));
-                            break;
-                        }
-                    }
-                } else {
-                    stream.next().await
-                };
-                let Some(chunk) = next_chunk else {
-                    break;
-                };
+            while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(error) => { failure = Some(error); break; }
@@ -243,10 +264,20 @@ where
                 let parsed = crate::streaming::sse_parser::consume_sse_payloads(&unparsed);
                 unparsed = parsed.remainder;
                 // Unknown events, completion, errors and any content commit the stream.
-                if pending.len() > 65_536 || parsed.payloads.iter().any(|event| !empty_prelude(event)) {
+                if unparsed.len() > 65_536 || parsed.payloads.iter().any(|event| !empty_prelude(event)) {
                     exposed = true;
+                    idle.0.store(true, Ordering::Relaxed);
                     unparsed.clear();
                     yield std::mem::take(&mut pending);
+                } else if pending.len() > 65_536 {
+                    // Bound buffering without treating a long run of metadata as content.
+                    // Forward only complete frames: a retry starts at a fresh frame boundary.
+                    let end = pending.rfind("\n\n").map(|i| i + 2).into_iter()
+                        .chain(pending.rfind("\n\r\n").map(|i| i + 3)).max().unwrap_or(0);
+                    if end != 0 {
+                        let remainder = pending.split_off(end);
+                        yield std::mem::replace(&mut pending, remainder);
+                    }
                 }
             }
             let retryable_stream = failure
@@ -280,7 +311,7 @@ where
                 })
             });
             // A partial event is not proof of an empty response; preserve it unmodified.
-            if no_replay || exposed || !unparsed.trim().is_empty() || !transport_failure {
+            if no_replay || exposed || partial_sse_data(unparsed.as_bytes()) || !transport_failure {
                 if !pending.is_empty() { yield pending; }
                 if let Some(ref error) = failure {
                     let detail = RequestFailure::stream(error, Some(budget.used()), attempts.status(), exposed)
@@ -334,7 +365,7 @@ pub(super) async fn response(
     attempts(
         identity,
         builder_opener(request, options, provider, api),
-        |response| Box::pin(super::utf8_stream::response(response)),
+        |response, idle| Box::pin(super::utf8_stream::response(response, idle)),
     )
     .await
 }
@@ -353,7 +384,7 @@ pub(super) async fn response_with_budget(
     attempts_with_budget(
         identity,
         builder_opener(request, options, provider, api),
-        |response| Box::pin(super::utf8_stream::response(response)),
+        |response, idle| Box::pin(super::utf8_stream::response(response, idle)),
         budget,
     )
     .await
@@ -389,6 +420,18 @@ fn builder_opener(
     }
 }
 
+/// A split keep-alive comment or event header has no data to replay. An
+/// unfinished data line (or unrecognized framing) still needs the raw guard.
+pub(super) fn partial_sse_data(frame: &[u8]) -> bool {
+    frame.split(|&b| b == b'\n').any(|line| {
+        !line.iter().all(u8::is_ascii_whitespace)
+            && !line.starts_with(b":")
+            && !line.starts_with(b"event:")
+            && !line.starts_with(b"id:")
+            && !line.starts_with(b"retry:")
+    })
+}
+
 pub(super) fn empty_prelude(payload: &str) -> bool {
     serde_json::from_str::<Value>(payload)
         .map(|event| empty_prelude_value(&event))
@@ -398,6 +441,8 @@ pub(super) fn empty_prelude(payload: &str) -> bool {
 /// The same rules for a parsed event. Decoders classify raw provider data with
 /// this before normalization can drop or rewrite it.
 pub(super) fn empty_prelude_value(event: &Value) -> bool {
+    let empty_list = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let empty_text = |v: &Value| v.is_null() || v == "";
     if !event["error"].is_null()
         || !event["provider_content"].is_null()
         || event["response_content_started"] == true
@@ -410,11 +455,36 @@ pub(super) fn empty_prelude_value(event: &Value) -> bool {
             .as_array()
             .is_none_or(Vec::is_empty),
         Some("response.metadata") => true,
+        Some("response.output_item.added") => {
+            let item = &event["item"];
+            match item["type"].as_str() {
+                Some("message") => empty_list(&item["content"]),
+                Some("reasoning") => {
+                    empty_list(&item["summary"])
+                        && empty_list(&item["content"])
+                        && empty_text(&item["encrypted_content"])
+                }
+                _ => false, // In particular, a function_call starts a tool delta.
+            }
+        }
+        Some("response.content_part.added" | "response.reasoning_summary_part.added") => {
+            let part = &event["part"];
+            matches!(
+                part["type"].as_str(),
+                Some("output_text" | "reasoning_text" | "summary_text")
+            ) && empty_text(&part["text"])
+                && empty_list(&part["annotations"])
+        }
+        Some(
+            "response.output_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta",
+        ) => empty_text(&event["delta"]),
         Some("message_start") => {
             let message = &event["message"];
-            message["content"].as_array().is_some_and(Vec::is_empty)
+            message.is_object()
+                && empty_list(&message["content"])
                 && message["stop_reason"].is_null()
-                && message["usage"]["output_tokens"].as_u64().unwrap_or(0) == 0
         }
         Some("content_block_start") => {
             let block = &event["content_block"];
@@ -423,17 +493,29 @@ pub(super) fn empty_prelude_value(event: &Value) -> bool {
                     .iter()
                     .all(|key| block[*key].is_null() || block[*key] == "")
         }
+        Some("content_block_delta") => {
+            let delta = &event["delta"];
+            match delta["type"].as_str() {
+                Some("text_delta") => empty_text(&delta["text"]),
+                Some("thinking_delta") => empty_text(&delta["thinking"]),
+                Some("signature_delta") => empty_text(&delta["signature"]),
+                Some("input_json_delta") => empty_text(&delta["partial_json"]),
+                _ => false,
+            }
+        }
+        Some("content_block_stop") => true, // Content/tool starts already commit their block.
         None => event["choices"].as_array().is_some_and(|choices| {
             event["usage"]["completion_tokens"].as_u64().unwrap_or(0) == 0
                 && choices.iter().all(|choice| {
                     choice["finish_reason"].is_null()
                         && choice["delta"].as_object().is_some_and(|delta| {
-                            delta.iter().all(|(key, value)| {
-                                (key == "role" && value == "assistant")
-                                    || (matches!(
-                                        key.as_str(),
-                                        "content" | "reasoning_content" | "reasoning"
-                                    ) && (value.is_null() || value == ""))
+                            delta.iter().all(|(key, value)| match key.as_str() {
+                                "role" => value == "assistant" || value.is_null(),
+                                "content" => empty_text(value) || empty_list(value),
+                                "reasoning_content" | "reasoning" | "refusal" => empty_text(value),
+                                "tool_calls" => empty_list(value),
+                                "function_call" => value.is_null(),
+                                _ => false,
                             })
                         })
                 })
@@ -445,6 +527,10 @@ pub(super) fn empty_prelude_value(event: &Value) -> bool {
 #[cfg(test)]
 #[path = "tests/stream_retry_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/stream_idle_tests.rs"]
+mod idle_tests;
 
 #[cfg(test)]
 #[path = "tests/stream_retry_tls_tests.rs"]

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getInitialLanguage, getLanguageDisplayName, resolveLanguage, supportedLanguages } from './languages';
 import { getTranslations, translate, type TranslationTree } from './index';
 import en from './en.json';
+import { invariantLabels, sharedSpellings } from './translation-exceptions.test-data';
 
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
 
@@ -46,6 +47,8 @@ describe('supported interface languages', () => {
       if (value) expect(actual[key].trim(), `${language.id}.${key}`).not.toBe('');
     }
     expect(getLanguageDisplayName(language.id, 'en')).not.toBe(language.locale);
+    expect(actual['designPage.remotionTitle']).toContain('Remotion');
+    expect(actual['codeWorkspace.saveShortcut']).toContain('Ctrl/⌘+S');
   });
 
   it.each(supportedLanguages.filter(lang => lang.id !== 'en'))('$id translates installed plugin controls', ({ id }) => {
@@ -53,6 +56,16 @@ describe('supported interface languages', () => {
     for (const [key, english] of Object.entries(en.installedPlugins)) {
       expect(dictionary[`installedPlugins.${key}`], `${id}: ${key}`).not.toBe(english);
     }
+  });
+
+  it.each(supportedLanguages.filter(lang => lang.id !== 'en'))('$id has no untranslated English labels', ({ id }) => {
+    const dictionary = flatten(getTranslations(id));
+    const untranslated = Object.entries(source).filter(([key, value]) => {
+      if (value !== dictionary[key] || invariantLabels.has(value) || sharedSpellings[id]?.includes(value)) return false;
+      if (!/\p{L}/u.test(value.replace(/\{\w+\}/g, ''))) return false; // punctuation, numbers and interpolations only
+      return !/^(?:(?:Ctrl|Alt|Shift|Cmd|Meta)\+)+(?:[A-Z0-9]|Enter|Tab|Esc)$/.test(value);
+    }).map(([key, value]) => `${key}: ${value}`);
+    expect(untranslated).toEqual([]);
   });
 
   it('falls back safely and preserves literal parameters and intentionally empty strings', () => {

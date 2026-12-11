@@ -257,37 +257,219 @@ impl Stores {
     }
 
     /// Scan all session shards once for both skill usage and MCP last-used
-    /// timestamps. Like `skill_usage`, an unreadable session is skipped and
-    /// reported instead of failing the whole scan.
+    /// timestamps, reusing a per-shard persistent cache for unchanged sessions.
+    /// Like `skill_usage`, an unreadable session is skipped and reported instead
+    /// of failing the whole scan.
     pub fn panel_usage(
         &self,
         now: chrono::DateTime<chrono::Utc>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PanelUsage> {
+        use super::{conversation_edit, layout, SessionDb};
+        use std::collections::HashSet;
+
         let mut result = PanelUsage::default();
         let stopped = std::cell::Cell::new(false);
         let cancelled = || {
             stopped.set(stopped.get() || cancelled());
             stopped.get()
         };
-        result.failures = self.scan_usage_shards(
-            Default::default(),
-            &cancelled,
-            |_, r| crate::services::skill_usage::panel_snapshot(r.0, now, &cancelled),
-            |(skills, mcp)| {
-                for (name, current) in skills {
-                    let total = result.skills.entry(name).or_default();
-                    total.uses = total.uses.saturating_add(current.uses);
-                    total.tokens_7d = total.tokens_7d.saturating_add(current.tokens_7d);
-                    total.last_used = total.last_used.max(current.last_used);
+        ensure!(!cancelled(), "Usage scan cancelled");
+
+        let cache_path = self.layout().cache_root().join(PANEL_USAGE_CACHE_FILE);
+        let mut cache = load_panel_usage_cache(&cache_path);
+        let mut dirty = false;
+        let mut seen = HashSet::new();
+        let locks = self.layout().lock_path("session");
+
+        for row in self.global().list_sessions(DirectoryFilter::default())? {
+            ensure!(!cancelled(), "Usage scan cancelled");
+            let id = &row.conversation.id;
+            seen.insert(id.clone());
+            let key = layout::storage_key(id)?;
+            let shard_dir = self.sessions().join(&key);
+            let fp = shard_fingerprint(&row, &shard_dir);
+
+            if let Some(entry) = fp.as_ref().and_then(|fp| {
+                cache
+                    .shards
+                    .get(id)
+                    .filter(|cached| &cached.fingerprint == fp)
+            }) {
+                let pending = self.pending(&key)?.is_some()
+                    || shard_dir.join(conversation_edit::PENDING).try_exists()?;
+                if !pending {
+                    entry
+                        .usage
+                        .merge_into(now, &mut result.skills, &mut result.mcp_last_used);
+                    continue;
                 }
-                for (name, at) in mcp {
-                    let last = result.mcp_last_used.entry(name).or_insert(at);
-                    *last = (*last).max(at);
+            }
+
+            let _namespace = self.namespace()?;
+            let scanned = match layout::lock_existing(&locks.join(&key), false) {
+                Err(e) => Err(e),
+                Ok(_lock) => {
+                    let current = self.global().incarnation(id, &key)?;
+                    let pending = self.pending(&key)?.is_some();
+                    (|| {
+                        ensure!(
+                            current.as_ref() == Some(&row.incarnation) && !pending,
+                            "Session unavailable"
+                        );
+                        self.check_selected(id, &row.incarnation)?;
+                        ensure!(
+                            !shard_dir.join(conversation_edit::PENDING).try_exists()?,
+                            "Session edit pending"
+                        );
+                        let shard = SessionDb {
+                            stores: self.clone(),
+                            id: id.clone(),
+                            key: key.clone(),
+                            incarnation: row.incarnation.clone(),
+                        };
+                        shard.connection_under_lock(
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                            |c| {
+                                let tx = c.transaction()?;
+                                layout::callback(|| {
+                                    crate::services::skill_usage::panel_snapshot_raw(&tx, &cancelled)
+                                })
+                            },
+                        )
+                    })()
                 }
-            },
-        )?;
+            };
+            ensure!(!cancelled(), "Usage scan cancelled");
+            match scanned {
+                Ok(raw) => {
+                    raw.merge_into(now, &mut result.skills, &mut result.mcp_last_used);
+                    if let Some(fp) = shard_fingerprint(&row, &shard_dir) {
+                        cache.shards.insert(
+                            id.clone(),
+                            CachedPanelShard {
+                                fingerprint: fp,
+                                usage: raw,
+                            },
+                        );
+                        dirty = true;
+                    }
+                }
+                Err(error) => {
+                    if cache.shards.remove(id).is_some() {
+                        dirty = true;
+                    }
+                    result.failures.push((id.clone(), format!("{error:#}")));
+                }
+            }
+        }
+
+        let before = cache.shards.len();
+        cache.shards.retain(|id, _| seen.contains(id));
+        if cache.shards.len() != before {
+            dirty = true;
+        }
+        if dirty {
+            save_panel_usage_cache(&cache_path, &cache);
+        }
+        ensure!(!cancelled(), "Usage scan cancelled");
         Ok(result)
+    }
+}
+
+const PANEL_USAGE_CACHE_FILE: &str = "panel-usage-v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ShardFingerprint {
+    incarnation: String,
+    content_revision: i64,
+    transcript_bytes: i64,
+    updated_at: String,
+    db_len: u64,
+    db_mtime_ns: u128,
+    wal_len: u64,
+    wal_mtime_ns: u128,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedPanelShard {
+    fingerprint: ShardFingerprint,
+    usage: crate::services::skill_usage::RawPanelShard,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PanelUsageCache {
+    version: u32,
+    #[serde(default)]
+    shards: HashMap<String, CachedPanelShard>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime_ns))
+}
+
+fn shard_fingerprint(
+    row: &super::DirectoryEntry,
+    shard_dir: &std::path::Path,
+) -> Option<ShardFingerprint> {
+    let (db_len, db_mtime_ns) = file_stamp(&shard_dir.join("session.db"))?;
+    let (wal_len, wal_mtime_ns) =
+        file_stamp(&shard_dir.join("session.db-wal")).unwrap_or((0, 0));
+    Some(ShardFingerprint {
+        incarnation: row.incarnation.clone(),
+        content_revision: row.content_revision,
+        transcript_bytes: row.transcript_bytes,
+        updated_at: row.conversation.updated_at.clone(),
+        db_len,
+        db_mtime_ns,
+        wal_len,
+        wal_mtime_ns,
+    })
+}
+
+fn load_panel_usage_cache(path: &std::path::Path) -> PanelUsageCache {
+    let Ok(bytes) = std::fs::read(path) else {
+        return PanelUsageCache {
+            version: 1,
+            shards: HashMap::new(),
+        };
+    };
+    match serde_json::from_slice::<PanelUsageCache>(&bytes) {
+        Ok(cache) if cache.version == 1 => cache,
+        _ => PanelUsageCache {
+            version: 1,
+            shards: HashMap::new(),
+        },
+    }
+}
+
+fn save_panel_usage_cache(path: &std::path::Path, cache: &PanelUsageCache) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        "{PANEL_USAGE_CACHE_FILE}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path).or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        });
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -395,6 +577,66 @@ mod usage_shard_tests {
             stores.panel_usage(now, || true).is_err(),
             "cancellation still stops the combined scan"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn panel_usage_caches_unchanged_shards_and_invalidates_on_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stores = Stores::open(root.path())?;
+        let s1 = stores.create("s1", Default::default())?;
+        s1.write(|w| {
+            let msg = w.append("assistant", "first")?;
+            w.tool(
+                &ToolCallRow {
+                    id: "t1".into(),
+                    message_id: msg,
+                    name: "Skill".into(),
+                    input: Some(r#"{"skill":"alpha"}"#.into()),
+                    output: Some("12345678".into()),
+                    is_error: false,
+                    sort_order: 0,
+                },
+                None,
+            )
+        })?;
+
+        let now = Utc::now();
+        let first = stores.panel_usage(now, || false)?;
+        assert_eq!(first.skills["alpha"].uses, 1);
+        assert_eq!(first.skills["alpha"].tokens_7d, 2);
+
+        let cache_path = stores.layout().cache_root().join(PANEL_USAGE_CACHE_FILE);
+        assert!(cache_path.is_file(), "panel_usage should persist shard cache");
+        let cached = load_panel_usage_cache(&cache_path);
+        assert!(cached.shards.contains_key("s1"));
+
+        // Second call hits cache and matches with both current `now` and future `now + 10d`.
+        let second = stores.panel_usage(now, || false)?;
+        assert_eq!(second.skills, first.skills);
+        let later = stores.panel_usage(now + chrono::Duration::days(10), || false)?;
+        assert_eq!(later.skills["alpha"].uses, 1);
+        assert_eq!(later.skills["alpha"].tokens_7d, 0);
+
+        // Appending a second tool call invalidates s1 and updates the totals.
+        s1.write(|w| {
+            let msg = w.append("assistant", "second")?;
+            w.tool(
+                &ToolCallRow {
+                    id: "t2".into(),
+                    message_id: msg,
+                    name: "Skill".into(),
+                    input: Some(r#"{"skill":"alpha"}"#.into()),
+                    output: Some("123456789012".into()),
+                    is_error: false,
+                    sort_order: 0,
+                },
+                None,
+            )
+        })?;
+        let updated = stores.panel_usage(Utc::now(), || false)?;
+        assert_eq!(updated.skills["alpha"].uses, 2);
+        assert_eq!(updated.skills["alpha"].tokens_7d, 5);
         Ok(())
     }
 

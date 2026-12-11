@@ -440,6 +440,31 @@ fn migrate_session_to_v17(tx: &Connection) -> Result<()> {
          DROP TRIGGER IF EXISTS transcript_trajectory_update;",
     )?;
     rename_unprefixed_tables(tx, &["message_trajectory"])?;
+    let has_mr_col = |name: &str| -> Result<bool> {
+        Ok(tx
+            .prepare("SELECT 1 FROM pragma_table_info('deepseek_code_model_requests') WHERE name=?1")?
+            .exists([name])?)
+    };
+    if !has_mr_col("normalized_usage")? {
+        tx.execute_batch(
+            "ALTER TABLE deepseek_code_model_requests ADD COLUMN normalized_usage TEXT;",
+        )?;
+    }
+    if !has_mr_col("origin_session")? {
+        tx.execute_batch(
+            "ALTER TABLE deepseek_code_model_requests ADD COLUMN origin_session TEXT;",
+        )?;
+    }
+    let has_rmd_norm: bool = tx
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('deepseek_code_request_metric_deltas') WHERE name='normalized_usage'",
+        )?
+        .exists([])?;
+    if !has_rmd_norm {
+        tx.execute_batch(
+            "ALTER TABLE deepseek_code_request_metric_deltas ADD COLUMN normalized_usage TEXT;",
+        )?;
+    }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS deepseek_code_message_trajectory_requests (
             message_id TEXT NOT NULL REFERENCES deepseek_code_messages(id) ON DELETE CASCADE,
@@ -652,7 +677,7 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
             ("execution_turns", "id conversation_id source_turn_id started_at ended_at elapsed_ms status"),
             ("mcp_tool_outputs", "conversation_id tool_use_id content_json metadata_json display_text is_error"),
             ("message_turns", "message_id turn_id"),
-            ("model_requests", "id message_id conversation_id request_number provider_id model response_model api_format status started_at_ms first_token_at_ms ended_at_ms total_duration_ms ttft_ms generation_ms throughput_tokens_per_second input_tokens output_tokens reasoning_tokens content_tokens total_tokens cache_read_tokens cache_write_tokens max_output_tokens effort finish_reason response_id timing_source error response_blocks_json usage_json normalized_usage origin_session"),
+            ("model_requests", "id message_id conversation_id request_number provider_id model response_model api_format status started_at_ms first_token_at_ms ended_at_ms total_duration_ms ttft_ms generation_ms throughput_tokens_per_second input_tokens output_tokens reasoning_tokens content_tokens total_tokens cache_read_tokens cache_write_tokens max_output_tokens effort finish_reason response_id timing_source error response_blocks_json usage_json"),
             ("native_boundaries", "message_id value"),
             ("compaction_state", "singleton local_count"),
             ("permission_approvals", "id conversation_id message_id tool_name action risk_level status user_decision decision_reason created_at decided_at"),
@@ -745,7 +770,7 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
             "Missing required session summary index or trigger"
         );
         &[("projection_state","singleton transcript_bytes first_prompt latest_prompt prompts_dirty history_edit request_count input_tokens output_tokens total_tokens"),
-          ("compaction_request","target_message"), ("compaction_cancellations","id reason"), ("file_read_stamps","digest"), ("request_metric_deltas","direction normalized_usage")]
+          ("compaction_request","target_message"), ("compaction_cancellations","id reason"), ("file_read_stamps","digest"), ("request_metric_deltas","direction")]
     } else {
         &[]
     };
@@ -918,6 +943,14 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
             tbl("tool_calls")
         ))?;
     }
+    let accounting: &[(&str, &str)] = if kind == SESSION && expected >= 17 {
+        &[
+            ("model_requests", "normalized_usage origin_session"),
+            ("request_metric_deltas", "normalized_usage"),
+        ]
+    } else {
+        &[]
+    };
     for &(table, required) in tables
         .iter()
         .chain(added)
@@ -936,6 +969,7 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
         .chain(edits)
         .chain(removed)
         .chain(receipts)
+        .chain(accounting)
     {
         let resolved = tbl(table);
         let actual = columns

@@ -175,13 +175,18 @@ async fn spawn_runs_named_teammates_concurrently_with_distinct_sessions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_spawn_marks_members_stopped_and_allows_delete() {
     enable_teams();
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            ([("content-type", "text/event-stream")], completion())
-        }),
-    );
+    let arrived = Arc::new(tokio::sync::Barrier::new(3));
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(arrived): State<Arc<tokio::sync::Barrier>>| async move {
+                    arrived.wait().await;
+                    std::future::pending::<String>().await
+                },
+            ),
+        )
+        .with_state(arrived.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -200,18 +205,19 @@ async fn cancelled_spawn_marks_members_stopped_and_allows_delete() {
         Path::new(&executor.workspace_cwd),
     )
     .unwrap();
-    let spawned = tokio::time::timeout(
-        Duration::from_millis(700),
-        executor.execute_team_spawn(&json!({
-            "team_name":"stuck",
-            "members":[
-                {"name":"alpha","prompt":"Wait forever."},
-                {"name":"beta","prompt":"Wait forever."}
-            ]
-        })),
-    )
-    .await;
-    assert!(spawned.is_err(), "spawn should still be waiting");
+    let input = json!({
+        "team_name":"stuck",
+        "members":[
+            {"name":"alpha","prompt":"Wait forever."},
+            {"name":"beta","prompt":"Wait forever."}
+        ]
+    });
+    tokio::select! {
+        result = executor.execute_team_spawn(&input) => panic!("spawn returned early: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(20), arrived.wait()) => {
+            ready.expect("both children reached the provider");
+        }
+    }
 
     // Dropping the leader turn must not leave phantom active members or
     // background executors that block cleanup.
@@ -224,10 +230,43 @@ async fn cancelled_spawn_marks_members_stopped_and_allows_delete() {
             .unwrap();
         assert!(!member.is_active);
         assert_eq!(member.status.as_deref(), Some("cancelled"));
+        assert!(!teams::is_live(member.session_id.as_deref().unwrap()));
     }
     let removed = teams::delete(&root, &parent).unwrap();
     assert!(removed.success, "{}", removed.message);
     server.abort();
+}
+
+#[tokio::test]
+async fn failed_team_preparation_releases_already_registered_members() {
+    enable_teams();
+    let temp = tempfile::tempdir().unwrap();
+    let parent = uuid::Uuid::new_v4().to_string();
+    let (executor, _) = executor(temp.path(), &parent, "http://127.0.0.1:1".into()).await;
+    let root = temp.path().join("data");
+    teams::create(
+        &root,
+        &parent,
+        "prep",
+        None,
+        None,
+        None,
+        Path::new(&executor.workspace_cwd),
+    )
+    .unwrap();
+    let error = executor
+        .execute_team_spawn(&json!({"team_name":"prep", "members":[
+            {"name":"alpha","prompt":"Wait"}, {"name":"beta","prompt":"Wait","agent_type":"missing"}
+        ]}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Unknown agent type"), "{error}");
+    let team = teams::read_team(&root, "prep").unwrap().unwrap();
+    let alpha = team.members.iter().find(|m| m.name == "alpha").unwrap();
+    assert!(!alpha.is_active);
+    assert_eq!(alpha.status.as_deref(), Some("cancelled"));
+    assert!(!teams::is_live(alpha.session_id.as_deref().unwrap()));
+    assert!(teams::delete(&root, &parent).unwrap().success);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

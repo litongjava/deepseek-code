@@ -1,4 +1,8 @@
 //! Bounded web tools: page markup must not consume the model's context window.
+use crate::config::web_fetch::{
+    WebFetchReaderConfig, WebFetchSettings, DEFAULT_FIRECRAWL_BASE, DEFAULT_JINA_BASE,
+};
+use crate::native_engine::tool_loop::EngineEvent;
 use anyhow::{anyhow, bail, Result};
 use futures::{stream::FuturesUnordered, StreamExt};
 use scraper::{ElementRef, Html, Selector};
@@ -6,19 +10,23 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    path::PathBuf,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PDF_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 const DEFAULT_CHARS: usize = 12_000;
 const MAX_CHARS: usize = 50_000;
+const PDF_AUTO_PAGE_LIMIT: usize = 10;
 const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const JINA_TIMEOUT: Duration = Duration::from_secs(30);
 /// Reader fallback for pages whose text is hidden behind client-side rendering.
-const JINA_READER_BASE: &str = "https://r.jina.ai/";
+const JINA_READER_BASE: &str = DEFAULT_JINA_BASE;
 const MAX_REDIRECTS: usize = 10;
 const THIN_HTML_CHARS: u64 = 200;
 const THIN_HTML_MIN_BYTES: usize = 1024;
@@ -27,8 +35,9 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "; WebReader)"
 );
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn http_url(url: &str) -> Result<reqwest::Url> {
+pub(crate) fn http_url(url: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("Only HTTP(S) URLs are supported");
@@ -141,7 +150,7 @@ pub(crate) async fn execute_approved_http_fetch_async(
     let page = direct_page_async(&client, &url, &input)
         .await
         .map_err(|_| anyhow!("Approved plaintext HTTP request failed or redirect refused"))?;
-    let mut result = render_page(page, input).await?;
+    let mut result = render_page(page, input, None).await?;
     result["transport"] = json!("plaintext_http");
     result["warning"] = json!("Fetched over unencrypted HTTP.");
     Ok(result)
@@ -177,7 +186,16 @@ impl Page {
     }
 }
 
-async fn render_page(page: Page, input: Value) -> Result<Value> {
+async fn render_page(
+    page: Page,
+    input: Value,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
+) -> Result<Value> {
+    let raw = input["raw"].as_bool().unwrap_or(false);
+    let mime = bare_mime(&page.content_type);
+    if !raw && is_pdf_content(&mime, &page.bytes) {
+        return render_pdf_page_async(page, input, event_tx).await;
+    }
     // Parsing a large document is CPU work; keep it off the async executor.
     tokio::task::spawn_blocking(move || page.render(&input)).await?
 }
@@ -365,11 +383,237 @@ fn readable_html(html: &str, url: &reqwest::Url) -> (String, String) {
 /// instead of an HTML rendering; HTML and any other representation stay
 /// acceptable, and per-request `headers` still override this default.
 fn fetch_headers() -> reqwest::header::HeaderMap {
-    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
-    HeaderMap::from_iter([(
-        ACCEPT,
-        HeaderValue::from_static("text/markdown, text/html, */*"),
-    )])
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
+    HeaderMap::from_iter([
+        (
+            ACCEPT,
+            HeaderValue::from_static("text/markdown, text/html, */*"),
+        ),
+        (
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        ),
+    ])
+}
+
+fn browser_retry_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT as UA_HEADER};
+    HeaderMap::from_iter([
+        (UA_HEADER, HeaderValue::from_static(BROWSER_USER_AGENT)),
+        (
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            ),
+        ),
+        (
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        ),
+        (
+            HeaderName::from_static("sec-fetch-dest"),
+            HeaderValue::from_static("document"),
+        ),
+        (
+            HeaderName::from_static("sec-fetch-mode"),
+            HeaderValue::from_static("navigate"),
+        ),
+        (
+            HeaderName::from_static("sec-fetch-site"),
+            HeaderValue::from_static("none"),
+        ),
+        (
+            HeaderName::from_static("upgrade-insecure-requests"),
+            HeaderValue::from_static("1"),
+        ),
+    ])
+}
+
+fn bare_mime(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_pdf_content(mime: &str, bytes: &[u8]) -> bool {
+    mime == "application/pdf" || bytes.starts_with(b"%PDF-")
+}
+
+fn pdf_response_limit(content_type: &str, url: &reqwest::Url) -> usize {
+    let mime = bare_mime(content_type);
+    if mime == "application/pdf"
+        || (mime == "application/octet-stream"
+            && url.path().to_ascii_lowercase().ends_with(".pdf"))
+    {
+        MAX_PDF_RESPONSE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    }
+}
+
+fn render_pdf_text_sync(bytes: &[u8], pages: Option<&str>) -> Result<(String, usize, Option<String>)> {
+    let structure = crate::ocr::pdf::load_structure(bytes)
+        .ok_or_else(|| anyhow!("Cannot read PDF: the PDF structure cannot be parsed"))?;
+    let total = structure.document.get_pages().len();
+    if total == 0 {
+        bail!("The PDF has no pages");
+    }
+    let (effective_pages, range_note) = if pages.is_some() || total <= PDF_AUTO_PAGE_LIMIT {
+        (pages.map(str::to_owned), None)
+    } else {
+        (
+            Some(format!("1-{PDF_AUTO_PAGE_LIMIT}")),
+            Some(format!(
+                "PDF has {total} pages; showing pages 1-{PDF_AUTO_PAGE_LIMIT}. Pass pages (e.g. \"11-20\") to read more."
+            )),
+        )
+    };
+    let (first, last) = crate::ocr::pdf::selected_pages(effective_pages.as_deref(), total)?;
+    let content = (first..=last)
+        .map(|page| {
+            let extracted = if structure.decrypted {
+                crate::ocr::pdf::extract_page(&structure.document, page as u32)
+            } else {
+                crate::ocr::pdf::ExtractedPage {
+                    text: String::new(),
+                    failed: true,
+                }
+            };
+            if extracted.failed {
+                format!(
+                    "--- Page {page} (text layer unreadable) ---\n[Page {page}: the PDF text layer could not be extracted]"
+                )
+            } else {
+                format!("--- Page {page} ---\n{}", extracted.text.trim_end())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok((content, total, range_note))
+}
+
+async fn render_pdf_page_async(
+    page: Page,
+    input: Value,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
+) -> Result<Value> {
+    if page.truncated {
+        bail!(
+            "PDF exceeded the {} MiB download limit and was truncated; cannot parse reliably",
+            MAX_PDF_RESPONSE_BYTES / (1024 * 1024)
+        );
+    }
+    let requested_pages = input["pages"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    let bytes_for_count = page.bytes.clone();
+    let total_pages = tokio::task::spawn_blocking(move || {
+        crate::ocr::pdf::load_structure(&bytes_for_count)
+            .map(|s| s.document.get_pages().len())
+    })
+    .await?
+    .ok_or_else(|| anyhow!("Cannot read PDF from {}: the PDF structure cannot be parsed", page.final_url))?;
+    if total_pages == 0 {
+        bail!("The PDF has no pages");
+    }
+    let (effective_pages, range_note) = if requested_pages.is_some() || total_pages <= PDF_AUTO_PAGE_LIMIT {
+        (requested_pages, None)
+    } else {
+        (
+            Some(format!("1-{PDF_AUTO_PAGE_LIMIT}")),
+            Some(format!(
+                "PDF has {total_pages} pages; showing pages 1-{PDF_AUTO_PAGE_LIMIT}. Pass pages (e.g. \"11-20\") to read more."
+            )),
+        )
+    };
+    let sender = match event_tx {
+        Some(tx) => tx,
+        None => {
+            let (tx, mut rx) = mpsc::channel(32);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            tx
+        }
+    };
+    let service = crate::ocr::service().map(|service| service.as_ref());
+    let downloaded_bytes = page.bytes.len();
+    let pdf_value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
+        display_path: PathBuf::from(&page.final_url),
+        bytes: page.bytes,
+        pages: effective_pages.as_deref(),
+        use_layout: false,
+        use_seal: None,
+        use_table: None,
+        use_formula: None,
+        service,
+        sender,
+        digest: None,
+        #[cfg(test)]
+        exchange: None,
+        #[cfg(test)]
+        admission: None,
+    })
+    .await?;
+
+    let text = pdf_value["content"].as_str().unwrap_or_default();
+    let (text, collapsed) = super::base64_collapse::collapse(text);
+    let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = input["max_chars"]
+        .as_u64()
+        .unwrap_or(DEFAULT_CHARS as u64)
+        .clamp(1, MAX_CHARS as u64) as usize;
+    let total_chars = text.chars().count();
+    let mut content: String = text.chars().skip(offset).take(limit).collect();
+    let returned_chars = content.chars().count();
+    let has_more = offset.saturating_add(returned_chars) < total_chars;
+    if collapsed > 0 && !content.is_empty() {
+        content.push('\n');
+        content.push_str(&super::base64_collapse::note(collapsed));
+    }
+    let mut notes = Vec::new();
+    if let Some(note) = range_note {
+        notes.push(note);
+    }
+    if has_more {
+        notes.push(
+            "Additional extracted text is available by fetching this URL with next_offset as offset."
+                .to_owned(),
+        );
+    }
+    if total_chars == 0 {
+        notes.push("No readable text was found in this PDF.".to_owned());
+    }
+    let mut result = json!({
+        "url": page.final_url,
+        "title": "",
+        "content_type": page.content_type,
+        "format": "pdf",
+        "pages": total_pages,
+        "content": content,
+        "downloaded_bytes": downloaded_bytes,
+        "total_extracted_chars": total_chars,
+        "returned_chars": returned_chars,
+        "offset": offset,
+        "max_chars": limit,
+        "truncated": has_more || offset > 0,
+        "source_truncated": false,
+        "next_offset": if has_more { Some(offset + returned_chars) } else { None },
+        "note": if notes.is_empty() { None } else { Some(notes.join(" ")) },
+    });
+    if let Some(ocr_pages) = pdf_value.get("ocr_pages") {
+        result["ocr_pages"] = ocr_pages.clone();
+    }
+    if let Some(partial) = pdf_value.get("partial") {
+        result["partial"] = partial.clone();
+    }
+    if let Some(via) = page.via {
+        result["via"] = Value::String(via.to_owned());
+    }
+    Ok(result)
 }
 
 fn page_result(
@@ -381,22 +625,71 @@ fn page_result(
 ) -> Result<Value> {
     // Media types may carry parameters and any letter case; classify by the
     // bare type so `Text/Markdown; charset=utf-8` stays Markdown.
-    let mime = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let mime = bare_mime(content_type);
+    let raw = input["raw"].as_bool().unwrap_or(false);
+    if !raw && is_pdf_content(&mime, bytes) {
+        if source_truncated {
+            bail!(
+                "PDF exceeded the {} MiB download limit and was truncated; cannot parse reliably",
+                MAX_PDF_RESPONSE_BYTES / (1024 * 1024)
+            );
+        }
+        let requested_pages = input["pages"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let (pdf_text, total_pages, range_note) = render_pdf_text_sync(bytes, requested_pages)?;
+        let (text, collapsed) = super::base64_collapse::collapse(&pdf_text);
+        let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = input["max_chars"]
+            .as_u64()
+            .unwrap_or(DEFAULT_CHARS as u64)
+            .clamp(1, MAX_CHARS as u64) as usize;
+        let total_chars = text.chars().count();
+        let mut content: String = text.chars().skip(offset).take(limit).collect();
+        let returned_chars = content.chars().count();
+        let has_more = offset.saturating_add(returned_chars) < total_chars;
+        if collapsed > 0 && !content.is_empty() {
+            content.push('\n');
+            content.push_str(&super::base64_collapse::note(collapsed));
+        }
+        let mut notes = Vec::new();
+        if let Some(note) = range_note {
+            notes.push(note);
+        }
+        if has_more {
+            notes.push(
+                "Additional extracted text is available by fetching this URL with next_offset as offset."
+                    .to_owned(),
+            );
+        }
+        return Ok(json!({
+            "url": url,
+            "title": "",
+            "content_type": content_type,
+            "format": "pdf",
+            "pages": total_pages,
+            "content": content,
+            "downloaded_bytes": bytes.len(),
+            "total_extracted_chars": total_chars,
+            "returned_chars": returned_chars,
+            "offset": offset,
+            "max_chars": limit,
+            "truncated": has_more || offset > 0,
+            "source_truncated": false,
+            "next_offset": if has_more { Some(offset + returned_chars) } else { None },
+            "note": if notes.is_empty() { None } else { Some(notes.join(" ")) },
+        }));
+    }
     let markdown = mime == "text/markdown";
     let is_text = mime.starts_with("text/")
         || ["json", "xml", "javascript"]
             .iter()
             .any(|kind| mime.contains(kind));
     if !is_text {
-        bail!("Unsupported content type {content_type}; WebFetch reads text and HTML pages");
+        bail!("Unsupported content type {content_type}; WebFetch reads text, HTML, and PDF pages");
     }
     let body = String::from_utf8_lossy(bytes);
-    let raw = input["raw"].as_bool().unwrap_or(false);
     // Markdown may contain literal HTML blocks; only HTML media types and
     // unlabeled markup are converted to readable text.
     let is_html = !markdown
@@ -435,10 +728,17 @@ fn page_result(
     }))
 }
 
-async fn read_bounded(mut response: reqwest::Response) -> Result<(Vec<u8>, bool)> {
+async fn read_bounded(response: reqwest::Response) -> Result<(Vec<u8>, bool)> {
+    read_bounded_limit(response, MAX_RESPONSE_BYTES).await
+}
+
+async fn read_bounded_limit(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+        let remaining = max_bytes.saturating_sub(bytes.len());
         bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
         if chunk.len() > remaining {
             return Ok((bytes, true));
@@ -504,14 +804,79 @@ fn error_chain(error: &anyhow::Error) -> String {
     message
 }
 
-/// A large HTML download that yields almost no readable text is usually a
-/// client-side rendered shell; the reader may still return its content.
+/// Detect unrendered client-side template placeholders such as Angular/Vue
+/// `{{news.byLine}}` so CSR shells with lengthy boilerplate still fall back.
+fn has_unrendered_template(text: &str) -> bool {
+    let mut count = 0usize;
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let inner = after[..end].trim();
+            if !inner.is_empty() && inner.len() <= 80 && !inner.contains('\n') {
+                count += 1;
+                if count >= 3 {
+                    return true;
+                }
+            }
+            rest = &after[end + 2..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Detect Jina Reader HTTP 200 responses that actually report an upstream HTTP
+/// error or access-denied page (e.g. `Warning: Target URL returned error 403`).
+fn detect_jina_soft_error(content_type: &str, bytes: &[u8]) -> Option<String> {
+    let mime = bare_mime(content_type);
+    if !mime.starts_with("text/") && !mime.contains("markdown") && !mime.is_empty() {
+        return None;
+    }
+    let prefix_len = bytes.len().min(4096);
+    let prefix = String::from_utf8_lossy(&bytes[..prefix_len]);
+    for line in prefix.lines().take(20) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Warning: Target URL returned error ") {
+            return Some(format!("Target URL returned error {rest}"));
+        }
+    }
+    let lower = prefix.to_ascii_lowercase();
+    let title_blocked = [
+        "title: access denied",
+        "title: 403 forbidden",
+        "title: 400 bad request",
+        "title: attention required! | cloudflare",
+        "title: just a moment...",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if title_blocked
+        && (bytes.len() < 4096
+            || lower.contains("you don't have permission to access")
+            || lower.contains("access denied"))
+    {
+        let title = prefix
+            .lines()
+            .find(|l| l.trim_start().to_ascii_lowercase().starts_with("title:"))
+            .map(str::trim)
+            .unwrap_or("Access Denied");
+        return Some(title.to_owned());
+    }
+    None
+}
+
+/// A large HTML download that yields almost no readable text — or unrendered
+/// template placeholders — is usually a client-side rendered shell; a reader
+/// or headless browser may still return its content.
 fn is_thin_html(page: &Page, result: &Value, input: &Value) -> bool {
     !input["raw"].as_bool().unwrap_or(false)
         && page.content_type.to_ascii_lowercase().contains("html")
         && result["format"] == "readable_text"
-        && page.bytes.len() >= THIN_HTML_MIN_BYTES
-        && result["total_extracted_chars"].as_u64().unwrap_or(0) < THIN_HTML_CHARS
+        && ((page.bytes.len() >= THIN_HTML_MIN_BYTES
+            && result["total_extracted_chars"].as_u64().unwrap_or(0) < THIN_HTML_CHARS)
+            || has_unrendered_template(result["content"].as_str().unwrap_or_default()))
 }
 
 fn async_client(
@@ -558,15 +923,41 @@ async fn direct_page_async(
     url: &reqwest::Url,
     input: &Value,
 ) -> Result<Page> {
-    let mut request = client.get(url.clone());
-    if let Some(headers) = input["headers"].as_object() {
-        for (key, value) in headers {
-            if let Some(value) = value.as_str() {
-                request = request.header(key, value);
+    let custom_headers = input["headers"].as_object();
+    let send_once = |use_browser_headers: bool| {
+        let mut request = client.get(url.clone());
+        if use_browser_headers {
+            request = request.headers(browser_retry_headers());
+        }
+        if let Some(headers) = custom_headers {
+            for (key, value) in headers {
+                if let Some(value) = value.as_str() {
+                    request = request.header(key, value);
+                }
             }
         }
-    }
-    let response = request.send().await?.error_for_status()?;
+        request.send()
+    };
+    let response = match send_once(false).await?.error_for_status() {
+        Ok(resp) => resp,
+        Err(error)
+            if is_cacheable(input)
+                && error
+                    .status()
+                    .is_some_and(|s| matches!(s.as_u16(), 403 | 406)) =>
+        {
+            // Retry once with standard browser headers when the site rejects
+            // the default bot/markdown negotiation headers.
+            match send_once(true).await {
+                Ok(retry_resp) => match retry_resp.error_for_status() {
+                    Ok(ok) => ok,
+                    Err(_) => return Err(error.into()),
+                },
+                Err(_) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let final_url = response.url().to_string();
     let content_type = response
         .headers()
@@ -574,7 +965,8 @@ async fn direct_page_async(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/plain")
         .to_string();
-    let (bytes, truncated) = read_bounded(response).await?;
+    let max_bytes = pdf_response_limit(&content_type, response.url());
+    let (bytes, truncated) = read_bounded_limit(response, max_bytes).await?;
     Ok(Page {
         final_url,
         content_type,
@@ -584,36 +976,172 @@ async fn direct_page_async(
     })
 }
 
-async fn jina_page_async(
+async fn reader_page_async(
     client: &reqwest::Client,
     url: &reqwest::Url,
-    jina_base: &str,
+    reader: &WebFetchReaderConfig,
 ) -> Result<Page> {
-    let response = client
-        .get(format!("{jina_base}{}", url.as_str()))
-        .header(reqwest::header::ACCEPT, "text/markdown")
-        .timeout(JINA_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()?;
-    // Keep the reader's real media type: an HTML error or challenge page must
-    // still go through readable_html instead of being returned as raw markup.
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "text/markdown".to_owned());
-    let (bytes, truncated) = read_bounded(response).await?;
-    if bytes.is_empty() {
-        bail!("Jina Reader returned an empty response");
+    match reader {
+        WebFetchReaderConfig::Jina {
+            base_url,
+            engine,
+            headers,
+            ..
+        } => {
+            let base = base_url.as_deref().unwrap_or(JINA_READER_BASE);
+            let mut request = client
+                .get(format!("{base}{}", url.as_str()))
+                .header(reqwest::header::ACCEPT, "text/markdown")
+                .timeout(JINA_TIMEOUT);
+            if let Some(api_key) = reader.resolve_api_key() {
+                request = request.bearer_auth(api_key);
+            }
+            let effective_engine = engine.as_deref().map(str::trim).filter(|e| !e.is_empty());
+            if let Some(engine) = effective_engine {
+                request = request.header("X-Engine", engine);
+            }
+            for (k, v) in headers {
+                request = request.header(k, v);
+            }
+            let response = request.send().await?.error_for_status()?;
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "text/markdown".to_owned());
+            let (bytes, truncated) = read_bounded(response).await?;
+            if bytes.is_empty() {
+                bail!("Jina Reader returned an empty response");
+            }
+            if let Some(reason) = detect_jina_soft_error(&content_type, &bytes) {
+                bail!("Jina Reader target error: {reason}");
+            }
+            Ok(Page {
+                final_url: url.to_string(),
+                content_type,
+                bytes,
+                truncated,
+                via: Some("jina_reader"),
+            })
+        }
+        WebFetchReaderConfig::Firecrawl {
+            base_url, headers, ..
+        } => {
+            let Some(api_key) = reader.resolve_api_key() else {
+                bail!("Firecrawl API key is not configured");
+            };
+            let endpoint = base_url.as_deref().unwrap_or(DEFAULT_FIRECRAWL_BASE);
+            let mut request = client
+                .post(endpoint)
+                .bearer_auth(api_key)
+                .json(&json!({
+                    "url": url.as_str(),
+                    "formats": ["markdown"],
+                }))
+                .timeout(JINA_TIMEOUT);
+            for (k, v) in headers {
+                request = request.header(k, v);
+            }
+            let response = request.send().await?.error_for_status()?;
+            let (bytes, truncated) = read_bounded(response).await?;
+            let body: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| anyhow!("Invalid Firecrawl JSON response: {e}"))?;
+            if body["success"].as_bool() == Some(false) {
+                let err = body["error"].as_str().unwrap_or("scrape failed");
+                bail!("Firecrawl error: {err}");
+            }
+            let markdown = body["data"]["markdown"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Firecrawl returned empty markdown"))?;
+            Ok(Page {
+                final_url: url.to_string(),
+                content_type: "text/markdown; charset=utf-8".to_owned(),
+                bytes: markdown.as_bytes().to_vec(),
+                truncated,
+                via: Some("firecrawl"),
+            })
+        }
+        WebFetchReaderConfig::Prefix {
+            base_url, headers, ..
+        } => {
+            let mut request = client
+                .get(format!("{base_url}{}", url.as_str()))
+                .header(reqwest::header::ACCEPT, "text/markdown, text/html, */*")
+                .timeout(JINA_TIMEOUT);
+            if let Some(api_key) = reader.resolve_api_key() {
+                request = request.bearer_auth(api_key);
+            }
+            for (k, v) in headers {
+                request = request.header(k, v);
+            }
+            let response = request.send().await?.error_for_status()?;
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "text/markdown".to_owned());
+            let (bytes, truncated) = read_bounded(response).await?;
+            if bytes.is_empty() {
+                bail!("External reader returned an empty response");
+            }
+            Ok(Page {
+                final_url: url.to_string(),
+                content_type,
+                bytes,
+                truncated,
+                via: Some("external_reader"),
+            })
+        }
     }
+}
+
+async fn try_readers_async(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    readers: &[WebFetchReaderConfig],
+) -> std::result::Result<Page, Vec<String>> {
+    let mut errors = Vec::new();
+    for reader in readers {
+        let label = match reader {
+            WebFetchReaderConfig::Jina { .. } => "Jina Reader",
+            WebFetchReaderConfig::Firecrawl { .. } => "Firecrawl",
+            WebFetchReaderConfig::Prefix { .. } => "External reader",
+        };
+        match reader_page_async(client, url, reader).await {
+            Ok(page) => return Ok(page),
+            Err(err) => errors.push(format!("{label} fallback failed: {}", error_chain(&err))),
+        }
+    }
+    Err(errors)
+}
+
+async fn try_playwright_page_async(
+    url: &reqwest::Url,
+    proxy: Option<&str>,
+    settings: &WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    allow_local_target: bool,
+) -> Result<Page> {
+    let chrome_path = settings.effective_chrome_path();
+    let out = super::web_playwright::fetch_page_via_playwright(
+        url,
+        proxy,
+        chrome_path.as_deref(),
+        data_root,
+        allow_local_target,
+        MAX_RESPONSE_BYTES,
+    )
+    .await?;
     Ok(Page {
-        final_url: url.to_string(),
-        content_type,
-        bytes,
-        truncated,
-        via: Some("jina_reader"),
+        final_url: out.final_url,
+        content_type: out.content_type,
+        bytes: out.bytes,
+        truncated: out.truncated,
+        via: Some("playwright_chrome"),
     })
 }
 
@@ -621,13 +1149,26 @@ async fn jina_page_async(
 /// tests can point at a local mock.
 #[cfg(test)]
 async fn fetch_with_options(input: Value, proxy: Option<&str>, jina_base: &str) -> Result<Value> {
-    fetch_with_policy(input, proxy, jina_base, false).await
+    let settings = WebFetchSettings {
+        playwright_fallback: false,
+        chrome_path: None,
+        readers: Some(vec![WebFetchReaderConfig::Jina {
+            base_url: Some(jina_base.to_owned()),
+            api_key_env: None,
+            api_key: None,
+            engine: None,
+            headers: HashMap::new(),
+        }]),
+    };
+    fetch_with_settings(input, proxy, &settings, None, None, false).await
 }
 
-async fn fetch_with_policy(
+async fn fetch_with_settings(
     input: Value,
     proxy: Option<&str>,
-    jina_base: &str,
+    settings: &WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
     upgraded: bool,
 ) -> Result<Value> {
     let url = http_url(
@@ -638,11 +1179,13 @@ async fn fetch_with_policy(
     let cacheable = is_cacheable(&input);
     if cacheable {
         if let Some(page) = cached(url.as_str()).filter(|page| !upgraded || page.via.is_none()) {
-            return render_page(page, input).await;
+            return render_page(page, input, event_tx).await;
         }
     }
     let allow_local_target = crate::permissions::web_fetch::requires_local_approval(url.as_str());
     let client = async_client(proxy, allow_local_target, None)?;
+    let readers = settings.effective_readers();
+    let use_playwright = settings.effective_playwright_fallback();
 
     let direct_page = match direct_page_async(&client, &url, &input).await {
         Ok(page) => page,
@@ -654,21 +1197,48 @@ async fn fetch_with_policy(
             }
             if !upgraded && jina_fallback_allowed(&input, &url) && should_fallback_on_error(&error)
             {
-                match jina_page_async(&client, &url, jina_base).await {
-                    Ok(page) => {
-                        let result = render_page(page.clone(), input).await?;
-                        if cacheable {
-                            remember(url.as_str(), &page);
+                let mut fallback_errors = Vec::new();
+                if !readers.is_empty() {
+                    match try_readers_async(&client, &url, &readers).await {
+                        Ok(page) => {
+                            let result = render_page(page.clone(), input, event_tx).await?;
+                            if cacheable {
+                                remember(url.as_str(), &page);
+                            }
+                            return Ok(result);
                         }
-                        return Ok(result);
+                        Err(errs) => fallback_errors.extend(errs),
                     }
-                    Err(jina_error) => {
-                        return Err(anyhow!(
-                            "WebFetch failed: {}; Jina Reader fallback failed: {}",
-                            error_chain(&error),
-                            error_chain(&jina_error)
-                        ))
+                }
+                if use_playwright {
+                    match try_playwright_page_async(
+                        &url,
+                        proxy,
+                        settings,
+                        data_root,
+                        allow_local_target,
+                    )
+                    .await
+                    {
+                        Ok(page) => {
+                            let result = render_page(page.clone(), input, event_tx).await?;
+                            if cacheable {
+                                remember(url.as_str(), &page);
+                            }
+                            return Ok(result);
+                        }
+                        Err(pw_err) => fallback_errors.push(format!(
+                            "Playwright fallback failed: {}",
+                            error_chain(&pw_err)
+                        )),
                     }
+                }
+                if !fallback_errors.is_empty() {
+                    return Err(anyhow!(
+                        "WebFetch failed: {}; {}",
+                        error_chain(&error),
+                        fallback_errors.join("; ")
+                    ));
                 }
             }
             return Err(anyhow!(error_chain(&error)));
@@ -677,7 +1247,7 @@ async fn fetch_with_policy(
 
     // A rendering failure is not a transport failure: unsupported binary
     // content such as images or archives must not go to a third-party reader.
-    let result = render_page(direct_page.clone(), input.clone())
+    let result = render_page(direct_page.clone(), input.clone(), event_tx.clone())
         .await
         .map_err(|error| anyhow!(error_chain(&error)))?;
 
@@ -685,12 +1255,36 @@ async fn fetch_with_policy(
         && jina_fallback_allowed(&input, &url)
         && is_thin_html(&direct_page, &result, &input)
     {
-        if let Ok(page) = jina_page_async(&client, &url, jina_base).await {
-            if let Ok(reader_result) = render_page(page.clone(), input).await {
-                if cacheable {
-                    remember(url.as_str(), &page);
+        if !readers.is_empty() {
+            if let Ok(page) = try_readers_async(&client, &url, &readers).await {
+                if let Ok(reader_result) =
+                    render_page(page.clone(), input.clone(), event_tx.clone()).await
+                {
+                    if !is_thin_html(&page, &reader_result, &input) {
+                        if cacheable {
+                            remember(url.as_str(), &page);
+                        }
+                        return Ok(reader_result);
+                    }
                 }
-                return Ok(reader_result);
+            }
+        }
+        if use_playwright {
+            if let Ok(page) = try_playwright_page_async(
+                &url,
+                proxy,
+                settings,
+                data_root,
+                allow_local_target,
+            )
+            .await
+            {
+                if let Ok(pw_result) = render_page(page.clone(), input, event_tx).await {
+                    if cacheable {
+                        remember(url.as_str(), &page);
+                    }
+                    return Ok(pw_result);
+                }
             }
         }
     }
@@ -700,12 +1294,24 @@ async fn fetch_with_policy(
     Ok(result)
 }
 
+pub(super) async fn fetch_model_with_settings(
+    input: Value,
+    proxy: Option<&str>,
+    settings: &WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
+    upgraded: bool,
+) -> Result<Value> {
+    fetch_with_settings(input, proxy, settings, data_root, event_tx, upgraded).await
+}
+
 pub(super) async fn fetch_model(
     input: Value,
     proxy: Option<&str>,
     upgraded: bool,
 ) -> Result<Value> {
-    fetch_with_policy(input, proxy, JINA_READER_BASE, upgraded).await
+    let settings = WebFetchSettings::default();
+    fetch_with_settings(input, proxy, &settings, None, None, upgraded).await
 }
 
 #[cfg(test)]
@@ -801,15 +1407,39 @@ fn direct_page_blocking(
     url: &reqwest::Url,
     input: &Value,
 ) -> Result<Page> {
-    let mut request = client.get(url.clone());
-    if let Some(headers) = input["headers"].as_object() {
-        for (key, value) in headers {
-            if let Some(value) = value.as_str() {
-                request = request.header(key, value);
+    let custom_headers = input["headers"].as_object();
+    let send_once = |use_browser_headers: bool| {
+        let mut request = client.get(url.clone());
+        if use_browser_headers {
+            request = request.headers(browser_retry_headers());
+        }
+        if let Some(headers) = custom_headers {
+            for (key, value) in headers {
+                if let Some(value) = value.as_str() {
+                    request = request.header(key, value);
+                }
             }
         }
-    }
-    let response = request.send()?.error_for_status()?;
+        request.send()
+    };
+    let response = match send_once(false)?.error_for_status() {
+        Ok(resp) => resp,
+        Err(error)
+            if is_cacheable(input)
+                && error
+                    .status()
+                    .is_some_and(|s| matches!(s.as_u16(), 403 | 406)) =>
+        {
+            match send_once(true) {
+                Ok(retry_resp) => match retry_resp.error_for_status() {
+                    Ok(ok) => ok,
+                    Err(_) => return Err(error.into()),
+                },
+                Err(_) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let final_url = response.url().to_string();
     let content_type = response
         .headers()
@@ -817,12 +1447,13 @@ fn direct_page_blocking(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/plain")
         .to_string();
+    let max_bytes = pdf_response_limit(&content_type, response.url());
     let mut bytes = Vec::new();
     response
-        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > MAX_RESPONSE_BYTES;
-    bytes.truncate(MAX_RESPONSE_BYTES);
+    let truncated = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
     Ok(Page {
         final_url,
         content_type,
@@ -837,12 +1468,18 @@ fn jina_page_blocking(
     url: &reqwest::Url,
     jina_base: &str,
 ) -> Result<Page> {
-    let response = client
+    let default_jina = WebFetchReaderConfig::default_jina();
+    let mut request = client
         .get(format!("{jina_base}{}", url.as_str()))
         .header(reqwest::header::ACCEPT, "text/markdown")
-        .timeout(JINA_TIMEOUT)
-        .send()?
-        .error_for_status()?;
+        .timeout(JINA_TIMEOUT);
+    if let Some(api_key) = default_jina.resolve_api_key() {
+        request = request.bearer_auth(api_key);
+    }
+    if let WebFetchReaderConfig::Jina { engine: Some(engine), .. } = &default_jina {
+        request = request.header("X-Engine", engine);
+    }
+    let response = request.send()?.error_for_status()?;
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -857,6 +1494,9 @@ fn jina_page_blocking(
     bytes.truncate(MAX_RESPONSE_BYTES);
     if bytes.is_empty() {
         bail!("Jina Reader returned an empty response");
+    }
+    if let Some(reason) = detect_jina_soft_error(&content_type, &bytes) {
+        bail!("Jina Reader target error: {reason}");
     }
     Ok(Page {
         final_url: url.to_string(),
@@ -1887,6 +2527,269 @@ mod tests {
         assert!(fetch(json!({"url":format!("{base}/missing")}))
             .await
             .is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn detects_jina_soft_errors_and_unrendered_templates() {
+        let jina_403 = b"Title: Access Denied\n\nURL Source: https://www.nasdaq.com/articles/test\n\nWarning: Target URL returned error 403: Forbidden\n\nMarkdown Content:\nYou don't have permission to access";
+        assert!(detect_jina_soft_error("text/markdown", jina_403).is_some());
+
+        let jina_400 = b"Title: 400 Bad Request\n\nWarning: Target URL returned error 400: Bad Request\n";
+        assert!(detect_jina_soft_error("text/markdown", jina_400).is_some());
+
+        let jina_ok = b"Title: Real News\n\nURL Source: https://example.com/news\n\nMarkdown Content:\nStocks moved today.";
+        assert!(detect_jina_soft_error("text/markdown", jina_ok).is_none());
+
+        let template_shell = "{{news.byLine}}, {{news.distributor}} - {{getTimeformat(news.publicationTime)}} {{news.disclaimer}} Important legal disclaimer text repeated to exceed 200 chars.";
+        assert!(has_unrendered_template(template_shell));
+        assert!(!has_unrendered_template("Normal article mentioning {{one_placeholder}} once."));
+    }
+
+    #[tokio::test]
+    async fn jina_soft_403_falls_through_to_next_reader_and_is_not_cached() {
+        let (proxy, seen) = spawn_mock_proxy(|target| {
+            if target.contains("jina.test") {
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/markdown".into())],
+                    b"Title: Access Denied\n\nWarning: Target URL returned error 403: Forbidden\n\nMarkdown Content:\nYou don't have permission".to_vec(),
+                )
+            } else if target.contains("backup.test") {
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/markdown".into())],
+                    b"# Backup Reader\n\nRecovered article body.".to_vec(),
+                )
+            } else {
+                (
+                    403,
+                    vec![("Content-Type".into(), "text/plain".into())],
+                    b"Forbidden".to_vec(),
+                )
+            }
+        })
+        .await;
+        let settings = WebFetchSettings {
+            playwright_fallback: false,
+            chrome_path: None,
+            readers: Some(vec![
+                WebFetchReaderConfig::Jina {
+                    base_url: Some("http://jina.test/".into()),
+                    api_key_env: None,
+                    api_key: None,
+                    engine: Some("browser".into()),
+                    headers: HashMap::new(),
+                },
+                WebFetchReaderConfig::Prefix {
+                    base_url: "http://backup.test/".into(),
+                    api_key_env: None,
+                    api_key: None,
+                    headers: HashMap::new(),
+                },
+            ]),
+        };
+        let result = fetch_with_settings(
+            json!({"url": "http://public.example/soft-403-chain"}),
+            Some(&proxy),
+            &settings,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["via"], "external_reader");
+        assert!(result["content"]
+            .as_str()
+            .unwrap()
+            .contains("Recovered article body."));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|u| u.contains("jina.test")));
+        assert!(seen.iter().any(|u| u.contains("backup.test")));
+    }
+
+    #[tokio::test]
+    async fn unrendered_template_html_triggers_reader_fallback() {
+        let fidelity_shell = format!(
+            "<!DOCTYPE html><html><head><title>News</title></head><body><main><p>{{{{news.byLine}}}}, {{{{news.distributor}}}} - {{{{getTimeformat(news.publicationTime)}}}} {{{{news.disclaimer}}}}</p><p>{}</p></main></body></html>",
+            "Legal disclaimer boilerplate. ".repeat(30)
+        );
+        let (proxy, _) = spawn_mock_proxy(move |target| {
+            if target.contains("jina.test") {
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/markdown".into())],
+                    b"# Rendered News\n\nReal article content from reader.".to_vec(),
+                )
+            } else {
+                (
+                    200,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    fidelity_shell.clone().into_bytes(),
+                )
+            }
+        })
+        .await;
+        let result = fetch_with_options(
+            json!({"url": "http://public.example/template-shell"}),
+            Some(&proxy),
+            "http://jina.test/",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["via"], "jina_reader");
+        assert!(result["content"]
+            .as_str()
+            .unwrap()
+            .contains("Real article content from reader."));
+    }
+
+    #[tokio::test]
+    async fn browser_header_retry_recovers_from_403_and_decompresses_gzip() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let app = axum::Router::new().route(
+            "/gzip-ua",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let ua = headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let lang = headers
+                    .get(axum::http::header::ACCEPT_LANGUAGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if !ua.contains("Chrome/") || lang.is_empty() {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::http::HeaderMap::new(),
+                        b"bot blocked".to_vec(),
+                    );
+                }
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder
+                    .write_all(b"<html><body><main><p>Compressed browser article</p></main></body></html>")
+                    .unwrap();
+                let gz = encoder.finish().unwrap();
+                let mut resp_headers = axum::http::HeaderMap::new();
+                resp_headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                resp_headers.insert(
+                    axum::http::header::CONTENT_ENCODING,
+                    axum::http::HeaderValue::from_static("gzip"),
+                );
+                (axum::http::StatusCode::OK, resp_headers, gz)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let result = fetch(json!({"url": format!("{base}/gzip-ua")}))
+            .await
+            .unwrap();
+        assert_eq!(result["format"], "readable_text");
+        assert_eq!(result["content"], "Compressed browser article");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pdf_download_extracts_text_async_and_sync() {
+        // Build a minimal valid 1-page PDF in memory with lopdf.
+        use lopdf::{dictionary, content::{Content, Operation}, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![50.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("After the Close Market Report 2026-12-10")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let pdf_for_route = pdf_bytes.clone();
+        let app = axum::Router::new().route(
+            "/report.pdf",
+            axum::routing::get(move || {
+                let body = pdf_for_route.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let async_res = fetch(json!({"url": format!("{base}/report.pdf")}))
+            .await
+            .unwrap();
+        assert_eq!(async_res["format"], "pdf");
+        assert_eq!(async_res["pages"], 1);
+        assert!(
+            async_res["content"]
+                .as_str()
+                .unwrap()
+                .contains("After the Close Market Report 2026-12-10"),
+            "{async_res}"
+        );
+
+        let url_sync = format!("{base}/report.pdf");
+        let sync_res = tokio::task::spawn_blocking(move || {
+            fetch_blocking(json!({"url": url_sync}), false)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sync_res["format"], "pdf");
+        assert_eq!(sync_res["pages"], 1);
+        assert!(sync_res["content"]
+            .as_str()
+            .unwrap()
+            .contains("After the Close Market Report 2026-12-10"));
         server.abort();
     }
 

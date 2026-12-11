@@ -6,6 +6,7 @@ impl ToolLoopExecutor {
         &mut self,
         gate: &AutoCompactionGate,
     ) -> Result<(String, Option<String>)> {
+        self.apply_reasoning_prompt();
         let messages = self.build_openai_messages()?;
         self.continue_openai(
             gate,
@@ -25,9 +26,6 @@ impl ToolLoopExecutor {
         cursor: Continuation<OpenAIMessage>,
     ) -> Result<(String, Option<String>)> {
         let mut conversation_messages = cursor.messages;
-        if cursor.iteration == 0 {
-            self.apply_reasoning_prompt();
-        }
 
         let mut full_text = cursor.text;
         let mut stop_reason = None;
@@ -78,6 +76,7 @@ impl ToolLoopExecutor {
             let api_key_len = self.provider.provider.api_key.len();
             self.ensure_permission_continuation()?;
             self.resume_pending_owned_children().await;
+            let cwd_notice = self.recover_removed_workspace(iteration);
             self.retain_in_flight_additions(&conversation_messages)?;
             if iteration == 0 {
                 let anchor = self.turn_start_anchor();
@@ -123,6 +122,9 @@ impl ToolLoopExecutor {
                 }
             }
             let durable_len = conversation_messages.len();
+            if let Some(notice) = cwd_notice {
+                self.push_openai_reminder(&mut conversation_messages, notice);
+            }
             for context in self.drain_async_hook_messages() {
                 // Async hook output is delivered once: it stays out of the
                 // recorded reminders, so a resumed history does not repeat it.
@@ -834,6 +836,7 @@ impl ToolLoopExecutor {
 
                 for idx in &indices {
                     let (raw_id, name, args_str) = &openai_tool_args[idx];
+                    let name = unqualified_tool_name(name);
                     let provider_id = canonical_provider_id(
                         raw_id,
                         &mut response_tool_ids,
@@ -849,7 +852,7 @@ impl ToolLoopExecutor {
                         .event_tx
                         .send(EngineEvent::ToolUseStart {
                             tool_use_id: invocation.clone(),
-                            tool_name: name.clone(),
+                            tool_name: name.to_owned(),
                             tool_input: input.clone(),
                             text_before: full_text.clone(),
                             display_title: self.task_display_title(name, &input).await,
@@ -873,7 +876,7 @@ impl ToolLoopExecutor {
                             id: provider_id.clone(),
                             call_type: "function".to_string(),
                             function: crate::native_engine::openai_client::FunctionCall {
-                                name: name.clone(),
+                                name: name.to_owned(),
                                 arguments: args_str.clone(),
                             },
                         },
@@ -882,7 +885,7 @@ impl ToolLoopExecutor {
                     pending_tool_calls.push(PendingToolCall {
                         provider_id,
                         id: invocation,
-                        name: name.clone(),
+                        name: name.to_owned(),
                         input,
                         concurrent,
                     });
@@ -914,6 +917,8 @@ impl ToolLoopExecutor {
                 }
 
                 let shell_turn = ShellTurn::of(&pending_tool_calls, || self.read_alternatives());
+                let mut missing_playwright_urls: Vec<String> = Vec::new();
+                self.bash_coaching.observe_grep_turn(&pending_tool_calls);
                 if let Ok(mut slot) = self.shell_redundant_cd.lock() {
                     *slot = None;
                 }
@@ -935,7 +940,7 @@ impl ToolLoopExecutor {
                         );
                         let mcp = self.mcp_outputs.remove(&tc.id);
                         let mcp =
-                            self.finish_mcp_output(&tc.id, &tc.name, &output_str, is_error, mcp)?;
+                            self.finish_mcp_output(&tc.id, &tc.name, &actual_input, &output_str, is_error, mcp)?;
                         if !is_error {
                             if let Some(manager) = &self.permission_manager {
                                 manager.record_tool_success(self.conv_id.as_deref().unwrap_or(""));
@@ -954,7 +959,7 @@ impl ToolLoopExecutor {
                                 self.completed_model_text(tc, &actual_input, &output_str, is_error)?
                             }
                         };
-                        if !is_error && tc.name == "TodoWrite" {
+                        if !is_error && is_todo_write_call(&tc.name, &actual_input) {
                             called_todo_write = true;
                         }
                         if is_single_file_read_call(&tc.name, &actual_input) {
@@ -991,6 +996,21 @@ impl ToolLoopExecutor {
                                 if db_cli_tool.is_none() {
                                     db_cli_tool = detect_standalone_db_cli_tool(command);
                                 }
+                            }
+                        }
+                        if tc.name == "WebFetch"
+                            && is_error
+                            && output_str
+                                .contains(crate::tools::web_playwright::MISSING_PLAYWRIGHT_MARKER)
+                        {
+                            let url = actual_input["url"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_default();
+                            if !url.is_empty() && !missing_playwright_urls.iter().any(|u| u == url)
+                            {
+                                missing_playwright_urls.push(url.to_owned());
                             }
                         }
                         let _ = self
@@ -1076,6 +1096,14 @@ impl ToolLoopExecutor {
                     .await
                 {
                     self.push_openai_reminder(&mut conversation_messages, reminder);
+                }
+                if !missing_playwright_urls.is_empty() {
+                    self.push_openai_reminder(
+                        &mut conversation_messages,
+                        crate::tools::web_playwright::missing_playwright_reminder(
+                            &missing_playwright_urls,
+                        ),
+                    );
                 }
                 if let Some(cwd) = switched_cwd.as_deref() {
                     if is_deepseek_v4_1_model(&self.provider.model.id) {

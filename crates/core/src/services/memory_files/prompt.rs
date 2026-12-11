@@ -341,7 +341,7 @@ impl Admission {
     pub(crate) fn session(shard: &SessionDb) -> Result<Self> {
         let context = Self::context(shard.scoped_stores())?;
         let config = super::config(&context)?;
-        let memory = FileMemory::from_session(&context, shard.clone(), None)?;
+        let memory = memory_for_prompt(&context, shard)?;
         Ok(Self {
             memory,
             stage: None,
@@ -544,11 +544,54 @@ pub(crate) fn replay(
 /// Resolve the live binding before opening the transaction used for replay.
 pub(crate) fn project_index(shard: &SessionDb) -> Result<Option<PathBuf>> {
     let context = Admission::context(shard.scoped_stores())?;
-    let memory = FileMemory::from_session(&context, shard.clone(), None)?;
+    let memory = memory_for_prompt(&context, shard)?;
     Ok(memory.prompt_project_index())
 }
 
+// Only the running executor can suspend its own prompt's project indexes.
+// Startup, peer trust, project-memory tools and other sessions stay strict.
+tokio::task_local! {
+    pub(crate) static REMOVED_WORKSPACE: std::cell::RefCell<Option<(PathBuf, FileMemory)>>;
+}
+
+fn memory_for_prompt(context: &super::ServiceContext, shard: &SessionDb) -> Result<FileMemory> {
+    let error = match FileMemory::from_session(context, shard.clone(), None) {
+        Ok(memory) => return Ok(memory),
+        Err(error) => error,
+    };
+    let paused = REMOVED_WORKSPACE.try_with(|slot| {
+        let slot = slot.borrow();
+        let (path, memory) = slot.as_ref()?;
+        let bound = memory.session.as_ref()?;
+        if bound.incarnation() != shard.incarnation() || bound.id() != shard.id() {
+            return None;
+        }
+        // Preserve archived/untrusted project errors and canonical checks for
+        // surviving folders. A fallback cwd is never a project-memory scope.
+        let (_, workspace) = shard.code_selection_for_inspection().ok()?;
+        match workspace {
+            crate::db::session_store::ResumedWorkspace::Missing { missing_path, .. }
+                if missing_path == *path =>
+            {
+                Some(memory.clone())
+            }
+            _ => None,
+        }
+    });
+    paused.ok().flatten().ok_or(error)
+}
+
 impl FileMemory {
+    pub(crate) fn suspend_removed_workspace(&mut self, path: &Path) {
+        self.suspension = Some(format!(
+            "Project memory is paused: {} was removed",
+            path.display()
+        ));
+        let _ = REMOVED_WORKSPACE.try_with(|slot| {
+            slot.replace(Some((path.to_owned(), self.clone())));
+        });
+    }
+
     pub(crate) fn prompt_project_index(&self) -> Option<PathBuf> {
         self.suspension
             .is_none()

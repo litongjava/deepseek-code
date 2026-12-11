@@ -112,6 +112,9 @@ pub(super) async fn execute_builtin_tool(
     let web_fetch_proxy = (name == "WebFetch")
         .then(|| configured_web_fetch_proxy(search_config_path))
         .flatten();
+    let web_fetch_settings = (name == "WebFetch")
+        .then(|| configured_web_fetch_settings(search_config_path))
+        .unwrap_or_default();
     if crate::tools::external_agents::is_external_agent(name) {
         let tx = event_tx.clone();
         let agent_type = name.to_owned();
@@ -177,6 +180,9 @@ pub(super) async fn execute_builtin_tool(
         )
         .await;
     }
+    let web_fetch_data_root = (name == "WebFetch")
+        .then(|| search_config_path.and_then(crate::data_layout::data_root_of))
+        .flatten();
     if name == "WebFetch"
         && input["prompt"]
             .as_str()
@@ -186,8 +192,12 @@ pub(super) async fn execute_builtin_tool(
             input,
             provider,
             web_fetch_proxy.as_deref(),
+            &web_fetch_settings,
+            web_fetch_data_root,
+            Some(event_tx.clone()),
             None,
             options.clone(),
+            false,
         ))
         .await;
     }
@@ -211,14 +221,30 @@ pub(super) async fn execute_builtin_tool(
                 event_tx.clone(),
             )
             .await?
+        } else if name == "ApplyPatch" {
+            crate::tools::apply_patch_tool::execute_bound(input, cwd, session.as_ref())?
         } else if matches!(name, "Glob" | "Grep" | "ListDir") {
             let (name, cwd) = (name.to_owned(), cwd.to_owned());
+            let root = search_config_path
+                .and_then(crate::data_layout::data_root_of)
+                .map(ToOwned::to_owned);
             tokio::task::spawn_blocking(crate::tools::path_scope::carry(move || {
-                crate::tools::execute_tool(&name, input, &cwd)
+                if name == "ListDir" {
+                    crate::tools::execute_tool(&name, input, &cwd)
+                } else {
+                    crate::tools::search::execute(&name, input, &cwd, root.as_deref())
+                }
             }))
             .await??
         } else if name == "WebFetch" {
-            crate::tools::execute_web_fetch_async(input, web_fetch_proxy.as_deref()).await?
+            crate::tools::execute_web_fetch_async_with_settings(
+                input,
+                web_fetch_proxy.as_deref(),
+                &web_fetch_settings,
+                web_fetch_data_root,
+                Some(event_tx.clone()),
+            )
+            .await?
         } else if name == "OcrImage" {
             // The tool reports its stages through the turn's event channel;
             // the task-local leaves the `Tool` trait and every other tool
@@ -249,6 +275,22 @@ pub(super) async fn execute_builtin_tool(
         }
         return Ok(result);
     }
+    if input.get("queries").is_some() {
+        return web_search_batch::run(input, |single| {
+            search_one(single, provider, event_tx, search_config_path, options.clone())
+        })
+        .await;
+    }
+    search_one(input, provider, event_tx, search_config_path, options).await
+}
+
+async fn search_one(
+    input: Value,
+    provider: &ResolvedProvider,
+    event_tx: &mpsc::Sender<EngineEvent>,
+    search_config_path: Option<&std::path::Path>,
+    options: super::super::request_options::RequestOptions,
+) -> Result<Value> {
     let domains = input.clone();
     let filter = |result: Result<Value>| {
         result.map(|mut value| {
@@ -435,7 +477,21 @@ impl ToolLoopExecutor {
         input: &Value,
         approved: Option<(&str, bool)>,
     ) -> Result<Value> {
+        self.fetch_page_attempt(input, approved, false).await
+    }
+
+    pub(super) async fn fetch_page_attempt(
+        &self,
+        input: &Value,
+        approved: Option<(&str, bool)>,
+        answer_short_pages: bool,
+    ) -> Result<Value> {
         let proxy = configured_web_fetch_proxy(self.search_config_path.as_deref());
+        let settings = configured_web_fetch_settings(self.search_config_path.as_deref());
+        let data_root = self
+            .search_config_path
+            .as_deref()
+            .and_then(crate::data_layout::data_root_of);
         if !self.raw_web_fetch
             && input["prompt"]
                 .as_str()
@@ -445,12 +501,24 @@ impl ToolLoopExecutor {
                 input.clone(),
                 &self.provider.current()?,
                 proxy.as_deref(),
+                &settings,
+                data_root,
+                Some(self.event_tx.clone()),
                 approved,
                 self.openai_client.request_options.clone(),
+                answer_short_pages,
             ))
             .await;
         }
-        fetch_web_page(input.clone(), proxy.as_deref(), approved).await
+        fetch_web_page(
+            input.clone(),
+            proxy.as_deref(),
+            &settings,
+            data_root,
+            Some(self.event_tx.clone()),
+            approved,
+        )
+        .await
     }
 
     async fn run_builtin_inner_with_id(
@@ -484,6 +552,11 @@ impl ToolLoopExecutor {
                 crate::native_engine::child_session::check_delegated_memory(&context, parent)?;
             }
         }
+        if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
+            return self
+                .run_web_fetch_batch(tool_input, tool_use_id.unwrap_or_default(), cwd)
+                .await;
+        }
         if tool_name == "WebFetch" && is_http_fetch_input(tool_input) {
             return crate::tools::path_scope::with_permissions(
                 self.permission_manager.clone(),
@@ -500,7 +573,7 @@ impl ToolLoopExecutor {
         let mut input = shell_state_input(
             tool_name,
             &self.tool_run_input(tool_name, tool_input),
-            cwd,
+            &self.workspace_cwd,
             self.search_config_path.as_deref(),
             self.conv_id.as_deref(),
             self.permission_manager
@@ -532,7 +605,6 @@ impl ToolLoopExecutor {
             .get("__sandbox")
             .filter(|_| tool_input["dangerouslyDisableSandbox"] != true)
             .and_then(crate::tools::sandbox::register_asker);
-        // Boxed: tool futures are large and this runs nested inside delegated children.
         let edit_session = crate::permissions::PermissionManager::is_file_edit_tool(tool_name)
             .then(|| self.conv_id.clone())
             .flatten();
@@ -556,32 +628,42 @@ impl ToolLoopExecutor {
             None
         };
         let brush_mcp_handle = brush_mcp_ctx.clone();
-        let mut run = Box::pin(crate::tools::brush_mcp::scope(
-            brush_mcp_ctx,
-            crate::tools::path_scope::with_edit_session(
-                edit_session,
-                crate::tools::path_scope::with_permissions(
-                    self.permission_manager.clone(),
-                    crate::tools::path_scope::approved_auto_call(
-                        tool_name,
-                        &input,
-                        cwd,
-                        approved,
-                        execute_builtin_tool(
-                            tool_name,
-                            input.clone(),
-                            cwd,
-                            &self.provider,
-                            &self.event_tx,
-                            self.search_config_path.as_deref(),
-                            self.skill_shell_active,
-                            self.openai_client.request_options.clone(),
-                            self.file_state.session.clone(),
-                        ),
-                    ),
-                ),
-            ),
+        // `dc-todo-read`/`dc-todo-write` follow the TodoWrite tool policy, so a
+        // session without TodoWrite cannot reach the list through the shell.
+        let brush_todo_ctx = if matches!(tool_name, "Bash" | "Monitor")
+            && self.todo_write_available_or_loadable()
+        {
+            self.search_config_path
+                .as_deref()
+                .and_then(crate::data_layout::data_root_of)
+                .zip(self.conv_id.as_deref())
+                .map(|(root, session)| crate::tools::brush_todo::BrushTodoContext {
+                    root: root.to_path_buf(),
+                    session: session.to_owned(),
+                })
+        } else {
+            None
+        };
+        // Box the tool body before wrapping it: each task-local scope would
+        // otherwise embed the large inner future in its own debug frame.
+        let run = Box::pin(execute_builtin_tool(
+            tool_name,
+            input.clone(),
+            cwd,
+            &self.provider,
+            &self.event_tx,
+            self.search_config_path.as_deref(),
+            self.skill_shell_active,
+            self.openai_client.request_options.clone(),
+            self.file_state.session.clone(),
         ));
+        let run =
+            crate::tools::path_scope::approved_auto_call(tool_name, &input, cwd, approved, run);
+        let run = crate::tools::path_scope::with_permissions(self.permission_manager.clone(), run);
+        let run = crate::tools::path_scope::with_edit_session(edit_session, run);
+        let run = crate::tools::brush_todo::scope(brush_todo_ctx, run);
+        let run = crate::tools::brush_mcp::scope(brush_mcp_ctx, run);
+        tokio::pin!(run);
         let mut result = if let Some((_guard, mut questions)) = asker {
             loop {
                 tokio::select! {

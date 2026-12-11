@@ -87,6 +87,12 @@ pub(super) fn card(relative_path: String, map: Mapping) -> Result<Card, String> 
 }
 
 fn area(line: usize, text: &str) -> Option<Area> {
+    let text = text.trim_end();
+    let text = text
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once("[stale"))
+        .filter(|(_, note)| !note.contains(']'))
+        .map_or(text, |(item, _)| item);
     let (left, target) = text.strip_prefix("- ")?.rsplit_once('→')?;
     let (name, paths) = left.split_once(':')?;
     let paths = csv(paths);
@@ -123,8 +129,6 @@ pub(super) fn overview(
         return Err("invalid control character in overview".into());
     }
     let (watch, _) = patterns(&map, "watch")?;
-    let mut in_map = false;
-    let mut found = false;
     let mut areas = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for (i, line) in body.lines().enumerate() {
@@ -140,18 +144,9 @@ pub(super) fn overview(
                 continue;
             }
         }
-        if fence.is_some() {
-            continue;
-        }
-        if text.starts_with("## ") || text.starts_with("# ") {
-            in_map = matches!(text, "## Area map" | "## 区域地图");
-            found |= in_map;
-        } else if in_map {
+        if fence.is_none() {
             areas.extend(area(i, line));
         }
-    }
-    if !found {
-        return Err("missing area map heading".into());
     }
     Ok(Overview {
         relative_path,

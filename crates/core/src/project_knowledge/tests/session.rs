@@ -6,14 +6,17 @@ use serde_json::json;
 fn knowledge_freezes_absence_for_empty_disabled_and_internal_sessions() {
     let (root, ws) = (tempdir().unwrap(), tempdir().unwrap());
     let turn = |id, path, enabled| prepare(root.path(), id, path, enabled, true);
-    assert!(turn("empty", Some(ws.path()), true).block.is_none());
+    let finish =
+        |turn: crate::prompt::knowledge::Turn| turn.finish(|| panic!("no catalog needed")).unwrap();
+    assert!(finish(turn("empty", Some(ws.path()), true)).0.is_none());
     write(ws.path(), ".agents/knowledge/a.md", card("a", "abcd"));
     for (id, path, enabled) in [("off", Some(ws.path()), false), ("internal", None, true)] {
         let t = turn(id, path, enabled);
-        assert!(t.block.is_none() && t.changes.is_empty() && t.hints.is_none());
+        assert!(t.changes.is_empty());
+        assert!(matches!(finish(t), (None, None)));
     }
     for id in ["empty", "off", "internal"] {
-        assert!(turn(id, Some(ws.path()), true).block.is_none());
+        assert!(finish(turn(id, Some(ws.path()), true)).0.is_none());
     }
 }
 
@@ -33,9 +36,10 @@ fn frozen_block_follows_experience_and_only_new_overview_lines_are_announced() {
     write(p, ".agents/knowledge/a.md", card("a", "abcd"));
     let first = turn(true);
     assert!(first.changes.is_empty());
+    let (first_block, _) = first.finish(|| Ok(Vec::new())).unwrap();
     let blocks = first_message_reminders(SessionReminders {
         experience: Some("Experience".into()),
-        knowledge: first.block.clone(),
+        knowledge: first_block.clone(),
         loadable_tools: Some("Tools".into()),
         ..Default::default()
     });
@@ -50,7 +54,6 @@ fn frozen_block_follows_experience_and_only_new_overview_lines_are_announced() {
     map("unchanged\nrepeat\nnew\nrepeat\nadded\n");
     assert!(turn(false).changes.is_empty()); // replay doesn't consume the delta
     let next = turn(true);
-    assert_eq!(next.block, first.block);
     assert_eq!(
         next.changes,
         [
@@ -62,7 +65,57 @@ fn frozen_block_follows_experience_and_only_new_overview_lines_are_announced() {
             "added"
         ]
     );
+    assert_eq!(
+        next.finish(|| panic!("already frozen")).unwrap().0,
+        first_block
+    );
     assert!(turn(true).changes.is_empty());
+}
+
+#[test]
+fn lead_in_names_only_offered_editors_and_fits_the_byte_budget() {
+    let (root, ws) = (tempdir().unwrap(), tempdir().unwrap());
+    write(ws.path(), ".agents/knowledge/a.md", card("a", "abcd"));
+    for (id, offered, instruction) in [
+        (
+            "patch",
+            vec!["Write", "Edit", "ApplyPatch"],
+            "use ApplyPatch",
+        ),
+        (
+            "pair",
+            vec!["Write", "Edit"],
+            "use Write to create and Read, then Edit to update",
+        ),
+        ("write", vec!["Write"], "use Write to create"),
+        ("edit", vec!["Edit"], "Read, then Edit to update"),
+        ("read", vec!["Read"], "report the needed change"),
+    ] {
+        let t = || prepare(root.path(), id, Some(ws.path()), true, true);
+        let tools = || {
+            Ok(crate::tools::get_tool_definitions()
+                .into_iter()
+                .filter(|t| offered.contains(&t.name.as_str()))
+                .collect())
+        };
+        let block = t().finish(tools).unwrap().0.unwrap();
+        let (lead_in, _) = block.split_once("\n- .agents/knowledge/a.md").unwrap();
+        assert!(lead_in.len() < 1600, "{} bytes", lead_in.len());
+        assert!(lead_in.contains(instruction));
+        assert!(
+            lead_in.contains("the language the user writes in this session for headings and text")
+        );
+        assert!(lead_in.contains("Keep the file's language in partial edits"));
+        assert!(lead_in.contains("`- <area>: <path>, <path> → <card>.md` or `→ (no card)`"));
+        for name in ["ApplyPatch", "Edit", "Write"] {
+            assert_eq!(
+                lead_in.contains(name),
+                instruction.contains(name),
+                "{id}: {name}"
+            );
+        }
+        assert_eq!(t().finish(|| Ok(Vec::new())).unwrap().0.unwrap(), block);
+    }
 }
 
 #[test]
@@ -74,7 +127,9 @@ fn hints_cap_at_three_and_read_or_hinted_cards_stay_quiet_on_resume() {
     }
     let resume = || {
         prepare(root.path(), "s", Some(p), true, true)
-            .hints
+            .finish(|| Ok(Vec::new()))
+            .unwrap()
+            .1
             .unwrap()
     };
     let mut hints = resume();
@@ -114,7 +169,9 @@ fn codegraph_headers_and_search_result_paths_trigger_hints() {
     .enumerate()
     {
         let mut hints = prepare(root.path(), &i.to_string(), Some(p), true, true)
-            .hints
+            .finish(|| Ok(Vec::new()))
+            .unwrap()
+            .1
             .unwrap();
         assert_eq!(hints.for_result(p, name, &input, out).len(), 1, "{name}");
     }

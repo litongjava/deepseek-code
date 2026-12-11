@@ -333,6 +333,9 @@ pub fn edit_document(
             "Plan patch must contain a single operation targeting the session plan file"
         );
         let target_key = match &parsed.operations[0] {
+            apply_patch::PatchOperation::Add { .. } if previous.is_some() => {
+                anyhow::bail!("Plan file already exists; use Update File")
+            }
             apply_patch::PatchOperation::Add { path, .. }
             | apply_patch::PatchOperation::Update { path, .. } => path.clone(),
             _ => anyhow::bail!("Plan file only supports Add File or Update File patches"),
@@ -424,7 +427,7 @@ pub fn definitions() -> Vec<crate::tools::ToolDefinition> {
         crate::tools::ToolDefinition {
             summary: Some("Enter plan mode and research before changing code".into()),
             name: "EnterPlanMode".into(),
-            description: "Enter plan mode when the approach deserves the user's approval before code changes: several designs are viable, the user asked to review a plan, or the change is large or risky. In plan mode you can explore with read-only tools; Write and Edit accept only the session plan file, and shell commands follow the plan policy. The result names that file. Record your proposed approach there, then call ExitPlanMode to request approval. If the change is simple or already well specified, implement it directly instead.".into(),
+            description: "Enter plan mode when the approach deserves the user's approval before code changes: several designs are viable, the user asked to review a plan, or the change is large or risky. In plan mode you can explore with read-only tools; only the session plan file is writable, and shell commands follow the plan policy. The result names that file. Record your proposed approach there, then call ExitPlanMode to request approval. If the change is simple or already well specified, implement it directly instead.".into(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         // `plan` is still accepted from older transcripts but no longer advertised:

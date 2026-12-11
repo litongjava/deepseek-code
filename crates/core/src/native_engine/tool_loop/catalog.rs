@@ -131,12 +131,8 @@ pub(crate) fn builtin_catalog_for_session(
     compaction_requests: bool,
     delegation: bool,
     workflow: bool,
-    interactive_user: bool,
 ) -> Vec<crate::tools::ToolDefinition> {
     let mut tools = get_tool_definitions();
-    if !interactive_user {
-        tools.retain(|tool| tool.name != "AskUserQuestion");
-    }
     if !session_search {
         tools.retain(|tool| tool.name != crate::tools::context_search::NAME);
     }
@@ -581,8 +577,21 @@ impl ToolLoopExecutor {
 
     /// The system prompt sent with this request. The loadable-tool and skill
     /// lists travel in the first user message, not here.
-    pub(super) fn request_system_prompt(&self) -> Option<String> {
+    pub(super) fn request_system_prompt(
+        &self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
+        if let Some(slot) = self.file_editing_slot {
+            slot.render(&mut prompt, tools);
+        }
+        if let Some(rule) = self.deep_confirmation_rule {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str("You are in deep reasoning mode. ");
+            prompt.push_str(rule);
+        }
         if !self.session_system_rules.is_empty() {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -749,11 +758,6 @@ impl ToolLoopExecutor {
         if self.mcp_registry.is_none() || self.delegation_depth != 0 || self.mode_override.is_some() {
             tools.retain(|tool| tool.name != "McpInstall");
         }
-        if !self.permission_host_available {
-            // Asking the user needs a host that can answer. A non-interactive
-            // run must not be offered a tool that can only time out.
-            tools.retain(|tool| tool.name != "AskUserQuestion");
-        }
         if self.session_search_storage().is_none() {
             tools.retain(|tool| tool.name != crate::tools::context_search::NAME);
         }
@@ -883,7 +887,7 @@ impl ToolLoopExecutor {
         let customization = self.customization()?;
         let catalog = customization.described(self.builtin_catalog());
         let tools = self.prepare_tool_definitions(&customization, catalog)?;
-        let system_prompt = self.request_system_prompt();
+        let system_prompt = self.request_system_prompt(&tools);
         Ok(PreparedRequest {
             anthropic_cache_breakpoints: None,
             tools,

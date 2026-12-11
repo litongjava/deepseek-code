@@ -74,7 +74,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
         name: "ApplyPatch".into(),
         description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be updated, deleted, moved, or overwritten in this session. Wait for the read before patching; skip this step only for new files. If a file has changed since the read, read it again and rebuild the patch.\n\n\
 The patch is line-oriented and must start with `*** Begin Patch` and end with `*** End Patch`:\n\
-- `*** Add File: path` with one `+` line per new line (the file ends with a newline; no `+` lines creates an empty file).\n\
+- `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). It creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
@@ -94,6 +94,14 @@ Every path is validated before anything changes; traversal, symbolic-link target
 }
 
 pub(crate) fn execute(input: Value, cwd: &str) -> Result<Value> {
+    execute_bound(input, cwd, None)
+}
+
+pub(crate) fn execute_bound(
+    input: Value,
+    cwd: &str,
+    session: Option<&crate::db::session_store::SessionDb>,
+) -> Result<Value> {
     let patch_text = input["patch"]
         .as_str()
         .ok_or_else(|| anyhow!("patch required"))?;
@@ -161,6 +169,16 @@ pub(crate) fn execute(input: Value, cwd: &str) -> Result<Value> {
         _ => {}
     }
 
+    // A new Add target could appear after the executor's read-before-edit
+    // check. Authorize replacements against the actual plan we will install.
+    for (op, change) in parsed.operations.iter().zip(&plan.changes) {
+        if let (apply_patch::PatchOperation::Add { .. } | apply_patch::PatchOperation::Replace { .. },
+                DiskChange::Update { path, .. }) = (op, change)
+        {
+            let session = session.ok_or_else(|| anyhow!("Call Read on {} in a tracked session before replacing it", path.display()))?;
+            session.check_file_write(path)?;
+        }
+    }
     let report = apply_patch_apply::apply_plan(&roots, &plan, ApplyHooks::default());
     Ok(result(&plan, &report))
 }
@@ -220,6 +238,7 @@ pub(crate) fn parsed_raw_paths(input: &Value) -> Option<Vec<String>> {
     for op in parsed.operations {
         match op {
             apply_patch::PatchOperation::Add { path, .. }
+            | apply_patch::PatchOperation::Replace { path, .. }
             | apply_patch::PatchOperation::Update { path, .. }
             | apply_patch::PatchOperation::Delete { path } => paths.push(path),
             apply_patch::PatchOperation::Move { from, to, .. } => {

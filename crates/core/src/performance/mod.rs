@@ -1035,6 +1035,20 @@ pub(crate) fn save_output_in(
     Ok(path)
 }
 
+/// Persist the original rendered text before choosing a preview. The note's
+/// exact length counts toward the model budget, including the cache path.
+pub(crate) fn save_tool_output_note(
+    root: &std::path::Path,
+    output: &str,
+) -> std::io::Result<String> {
+    let path = save_output_in(&root.join("cache/tool-outputs"), output.as_bytes())?;
+    Ok(format!(
+        "\nSaved tool result ({} bytes, may already be truncated by the tool): {}",
+        output.len(),
+        path.display()
+    ))
+}
+
 /// No preview ranges are returned if persisting fails and the full original is used.
 pub(crate) fn retain_tool_output_with_ranges(
     root: &std::path::Path,
@@ -1045,13 +1059,8 @@ pub(crate) fn retain_tool_output_with_ranges(
     if output == preview && output.len() <= limit {
         return (output.to_string(), Some(PreviewRanges::whole(output.len())));
     }
-    match save_output_in(&root.join("cache/tool-outputs"), output.as_bytes()) {
-        Ok(path) => {
-            let note = format!(
-                "\nSaved tool result ({} bytes, may already be truncated by the tool): {}",
-                output.len(),
-                path.display()
-            );
+    match save_tool_output_note(root, output) {
+        Ok(note) => {
             let (text, ranges) = preview_with_ranges(preview, limit.saturating_sub(note.len()));
             (format!("{text}{note}"), Some(ranges))
         }

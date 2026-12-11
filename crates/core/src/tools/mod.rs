@@ -14,7 +14,9 @@ pub(crate) mod base64_collapse;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
 pub(crate) mod brush_mcp;
+pub(crate) mod brush_rg;
 pub mod brush_shell;
+pub(crate) mod brush_todo;
 pub(crate) mod database;
 mod lsp;
 pub mod managed_work;
@@ -23,7 +25,7 @@ pub mod ocr;
 pub mod plan_import;
 pub(crate) mod read;
 pub use read::allow_user_selected_file;
-mod search;
+pub(crate) mod search;
 mod sleep_guard;
 pub(crate) mod ssh;
 pub mod tasks;
@@ -92,7 +94,8 @@ mod shell_discovery;
 pub(crate) mod shell_input;
 mod shell_tool_description;
 mod web;
-pub(crate) use web::{execute_approved_http_fetch_async, validate_plaintext_http_input, HttpFallbackRequired};
+pub(crate) mod web_playwright;
+pub(crate) use web::{execute_approved_http_fetch_async, http_url, validate_plaintext_http_input, HttpFallbackRequired};
 pub use provider_search::search as search_provider;
 
 /// The SSH password prompt alone, for hosts without the managed-PTY roles.
@@ -220,7 +223,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Create a file or replace its whole contents".into()),
             name: "Write".to_string(),
-            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. For a partial change to an existing file, use Edit instead. The result reports the resolved path and how many bytes were written.".to_string(),
+            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. The result reports the resolved path and how many bytes were written.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -321,30 +324,35 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Read a web page and answer a prompt from it with the session model".into()),
             name: "WebFetch".to_string(),
-            description: "Read a web page and answer prompt from it with the session's model. The result is that answer, not the page markup or the raw response body. http(s) only; public HTTP tries HTTPS first. Plaintext HTTP requires a separate user grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local and private HTTPS addresses need approval unless the session is in bypass mode. Public redirects are followed automatically, but a public page is never allowed to redirect to a local or private address. HTML becomes readable text, and text, JSON, XML and JavaScript are read as-is. Cleaned text of 20,000 characters or fewer is returned directly; only longer text is summarized by the model from prompt, and a summary that exceeds its output limit falls back to the first 20,000 characters of the page text. Eligible public HTTPS pages can fall back to Jina Reader. HTTP requests are never sent to the reader. Downloads stop at 2 MiB, answers cover up to 50,000 characters from offset, and next_offset continues a truncated page; eligible HTTPS downloads are reused for fifteen minutes. When you need the exact response body, such as from a local JSON endpoint, run curl or a similar command through Bash instead.".to_string(),
+            description: "Read a web page or PDF, or ask one question of up to ten distinct pages: {\"urls\":[\"https://docs.rs/\",\"https://rust-lang.org/\"],\"prompt\":\"Who is this for?\"}. With urls, resolve permissions one URL at a time before fetching; answers, errors and denials appear in request order and share the output budget. Use url (not urls) with offset to continue one page. HTTP(S) only. A single public HTTP URL without a grant tries HTTPS first; a batch reviews plaintext access up front. Plaintext requires its own grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local/private HTTPS needs approval outside bypass. Public redirects cannot reach private destinations. HTML and PDFs (with OCR when available) become readable text. With url, text up to 20,000 characters is returned directly; longer pages use the session model. With urls, the model answers each readable page separately. Eligible HTTPS downloads use configured external readers, then optional Playwright, and are cached for fifteen minutes; HTTP never goes to external readers or Playwright. Downloads stop at 2 MiB (20 MiB for PDF); each read covers up to 50,000 characters. For exact response bodies use curl through Bash.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "url": { "description": "Page address to fetch; http(s) only.", "type": "string", "format": "uri" },
+                    "urls": { "description": "Distinct page addresses, in result order; cannot be combined with url or offset.", "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true, "items": { "type": "string", "format": "uri" } },
                     "prompt": { "description": "Question for the session's model to answer from the page text.", "type": "string" },
-                    "offset": { "description": "Zero-based character position to begin at; pass next_offset from a truncated result.", "type": "integer", "minimum": 0 }
+                    "offset": { "description": "Zero-based character position to begin at; pass next_offset from a truncated result.", "type": "integer", "minimum": 0 },
+                    "pages": { "description": "Optional page range for PDF documents (e.g. \"1-5\" or \"11-20\").", "type": "string" }
                 },
-                "required": ["url", "prompt"],
+                "required": ["prompt"],
+                "oneOf": [{"required":["url"]}, {"required":["urls"]}],
+                "not": {"required":["urls", "offset"]},
                 "additionalProperties": false
             }),
         },
         ToolDefinition {
             summary: Some("Search the web with the provider native search, or its public adapter when configured".into()),
             name: "WebSearch".to_string(),
-            description: "Use the provider's native web search, or its public adapter when configured. Each call returns at most eight results with a title, URL and snippet. allowed_domains keeps matching hosts and blocked_domains drops them; both include subdomains. The query must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, the call fails with a settings error; do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
+            description: "Use the provider's native web search, or its public adapter when configured. Pass query, or up to five queries together: {\"queries\":[\"Rust release notes\",\"Cargo release notes\"]}. Each query returns at most eight results with a title, URL and snippet. A batch groups results in query order, lists each shared URL under its first query, and reports how many duplicates were dropped. allowed_domains keeps matching hosts and blocked_domains drops them for every query; both include subdomains. Queries must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "description": "Search terms; non-empty and at most 2,000 characters.", "type": "string", "minLength": 2 },
+                    "queries": { "description": "Search terms in result order; use instead of query.", "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "string", "minLength": 2, "maxLength": 2000 } },
                     "allowed_domains": { "description": "Keep only results whose host matches one of these domains or a subdomain.", "type": "array", "items": { "type": "string" } },
                     "blocked_domains": { "description": "Drop results from these domains and their subdomains.", "type": "array", "items": { "type": "string" } }
                 },
-                "required": ["query"],
+                "oneOf": [{"required":["query"]}, {"required":["queries"]}],
                 "additionalProperties": false
             }),
         },
@@ -2304,7 +2312,7 @@ pub(crate) async fn tool_bash_async(
     // not reach it, nor the nested CLI or test runner it may start.
     crate::services::background_sessions::strip_internal_env(&mut cmd);
 
-    // Expose `dc-glob`, `dc-grep`, and `dc-read` to non-`brush` host shells via
+    // Expose `dc-glob`, `dc-read`, and `rg` to non-`brush` host shells via
     // lightweight PATH shims forwarding to `dcl tool <name>`.
     let _brush_mcp_bridge = if brush_needs_subprocess && !detach {
         match brush_mcp::current() {
@@ -2324,6 +2332,14 @@ pub(crate) async fn tool_bash_async(
     } else {
         None
     };
+    // A `dcl brush` child cannot see this task's session, so it is passed on
+    // for `dc-todo-read`/`dc-todo-write`.
+    if brush_needs_subprocess && !detach {
+        if let Some(todo) = brush_todo::task_context() {
+            cmd.env(brush_todo::ROOT_ENV, &todo.root);
+            cmd.env(brush_todo::SESSION_ENV, &todo.session);
+        }
+    }
     if resolved.wsl.is_none() {
         if let Some(shim_dir) = crate::runtime::resolve_default_data_dir()
             .ok()
@@ -2966,6 +2982,7 @@ pub fn filter_search_domains(result: &mut serde_json::Value, input: &serde_json:
 
 /// The model's WebFetch: the URL policy applies before any request is made.
 fn model_fetch_input(mut input: serde_json::Value) -> Result<(serde_json::Value, bool)> {
+    anyhow::ensure!(input.get("urls").is_none(), "WebFetch urls requires per-URL approval in a conversation; do not combine url and urls");
     let url = input["url"]
         .as_str()
         .ok_or_else(|| anyhow!("url required"))?;
@@ -2980,6 +2997,17 @@ fn tool_web_fetch_blocking(input: serde_json::Value) -> Result<serde_json::Value
 }
 async fn tool_web_fetch_async(input: serde_json::Value) -> Result<serde_json::Value> {
     execute_web_fetch_async(input, None).await
+}
+/// WebFetch with the configured transport proxy, settings, data root, and event channel.
+pub(crate) async fn execute_web_fetch_async_with_settings(
+    input: serde_json::Value,
+    proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&Path>,
+    event_tx: Option<tokio::sync::mpsc::Sender<crate::native_engine::tool_loop::EngineEvent>>,
+) -> Result<serde_json::Value> {
+    let (input, upgraded) = model_fetch_input(input)?;
+    web::fetch_model_with_settings(input, proxy, settings, data_root, event_tx, upgraded).await
 }
 /// WebFetch with the configured transport proxy, after the same URL policy.
 pub(crate) async fn execute_web_fetch_async(

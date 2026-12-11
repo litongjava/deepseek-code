@@ -20,7 +20,7 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 `atob`/`btoa`, `URL`/`URLSearchParams`, `setTimeout`/`clearTimeout`, `path` (`node:path`), `crypto` (`node:crypto`: \
 `randomUUID`, `randomBytes`, `createHash` for sha256/sha512/md5), and read-only workspace-sandboxed `fs` / `fs/promises` \
 (`existsSync`, `readFileSync`, `readdirSync`, `statSync`).\n\
-- Does NOT support `npm` or external `node_modules`. For file writes/edits, use `await tools.call(\"Write\" | \"Edit\", ...)`; \
+- Does NOT support `npm` or external `node_modules`. For file writes/edits, call an available file editing tool with `await tools.call(name, args)`; \
 for shell commands, use `Bash`.\n\
 - Each `tools.call` runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time).\n\

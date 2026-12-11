@@ -78,8 +78,8 @@ fn format_stale_todo_reminder(
         ),
     };
     let instruction = match turns_since_update {
-        Some(_) => "If you have started, completed, or changed any of these steps, call `TodoWrite` now to keep the todo list synchronized with actual progress.",
-        None => "Keep this list synchronized via `TodoWrite` as you start (`in_progress`) and verify (`completed`) each step.",
+        Some(_) => "If you have started, completed, or changed any of these steps, call `TodoWrite` (or `dc-todo-write` inside Bash) now to keep the todo list synchronized with actual progress.",
+        None => "Keep this list synchronized via `TodoWrite` (or `dc-todo-write` inside Bash) as you start (`in_progress`) and verify (`completed`) each step.",
     };
     Some(format!(
         "<system-reminder>\n{header}\n{body}\n\n{instruction}\n</system-reminder>"
@@ -117,10 +117,20 @@ pub(super) fn anthropic_last_assistant_called_todo_write(messages: &[AnthropicMe
         .find(|msg| msg.role == "assistant")
         .is_some_and(|msg| match &msg.content {
             AnthropicContent::Blocks(blocks) => blocks.iter().any(|block| {
-                matches!(block, ContentBlock::ToolUse { name, .. } if name == "TodoWrite")
+                matches!(block, ContentBlock::ToolUse { name, input, .. } if is_todo_write_call(name, input))
             }),
             AnthropicContent::Text(_) => false,
         })
+}
+
+/// Whether a tool call replaces the todo list: `TodoWrite` itself, or a `Bash`
+/// command that runs the `dc-todo-write` brush builtin.
+pub(super) fn is_todo_write_call(name: &str, input: &Value) -> bool {
+    name == "TodoWrite"
+        || (name == "Bash"
+            && input["command"]
+                .as_str()
+                .is_some_and(|command| command.contains(crate::tools::brush_todo::WRITE_COMMAND)))
 }
 
 pub(super) fn openai_last_assistant_called_todo_write(messages: &[OpenAIMessage]) -> bool {
@@ -130,9 +140,10 @@ pub(super) fn openai_last_assistant_called_todo_write(messages: &[OpenAIMessage]
         .find(|msg| msg.role == "assistant")
         .is_some_and(|msg| {
             msg.tool_calls.as_ref().is_some_and(|calls| {
-                calls
-                    .iter()
-                    .any(|call| call.function.name == "TodoWrite")
+                calls.iter().any(|call| {
+                    let input = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+                    is_todo_write_call(&call.function.name, &input)
+                })
             })
         })
 }
@@ -307,6 +318,33 @@ mod todo_reminder_tests {
             },
         ];
         assert!(!openai_last_assistant_called_todo_write(&openai_msgs));
+
+        let bash_todo_msgs = vec![
+            OpenAIMessage {
+                role: "assistant".into(),
+                content: OpenAIContent::Text(String::new()),
+                tool_calls: Some(vec![crate::native_engine::openai_client::OpenAIToolCall {
+                    id: "call_2".into(),
+                    call_type: "function".into(),
+                    function: crate::native_engine::openai_client::FunctionCall {
+                        name: "Bash".into(),
+                        arguments: r#"{"command":"cargo test && dc-todo-write --completed done"}"#.into(),
+                    },
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+                provider_content: None,
+            },
+            OpenAIMessage {
+                role: "user".into(),
+                content: OpenAIContent::Text("continue".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                provider_content: None,
+            },
+        ];
+        assert!(openai_last_assistant_called_todo_write(&bash_todo_msgs));
     }
 
     #[test]

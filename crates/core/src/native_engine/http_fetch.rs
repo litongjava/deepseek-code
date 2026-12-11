@@ -46,7 +46,24 @@ impl ToolLoopExecutor {
         } else {
             None
         };
+        let (scope, exact) = self
+            .review_plaintext(input, id, &url, saved, reason, false)
+            .await?;
+        self.fetch_http_attempt(input, Some((&scope, exact))).await
+    }
+
+    pub(super) async fn review_plaintext(
+        &self,
+        input: &Value,
+        id: &str,
+        url: &reqwest::Url,
+        saved: bool,
+        reason: Option<String>,
+        force_review: bool,
+    ) -> Result<(String, bool)> {
         crate::tools::validate_plaintext_http_input(input)?;
+        let origin = url.origin().ascii_serialization();
+        let local = crate::permissions::web_fetch::requires_local_approval(url.as_str());
         let explicit_local_ask = local
             && self.permission_manager.as_ref().is_some_and(|pm| {
                 let decision = pm.evaluate_permission(&crate::permissions::PermissionContext {
@@ -64,7 +81,7 @@ impl ToolLoopExecutor {
                             | crate::permissions::DecisionOrigin::ToolSetting
                     )
             });
-        let exact = if saved && !explicit_local_ask {
+        let exact = if saved && !explicit_local_ask && !force_review {
             false
         } else {
             let mut review = json!({"url":url.as_str(), "origin":origin, "local":local});
@@ -86,11 +103,7 @@ impl ToolLoopExecutor {
                 true
             }
         };
-        self.fetch_http_attempt(
-            input,
-            Some((if exact { url.as_str() } else { &origin }, exact)),
-        )
-        .await
+        Ok((if exact { url.to_string() } else { origin }, exact))
     }
 
     async fn ask_http_scope(&self, id: &str, review: Value) -> Result<Option<GrantScope>> {

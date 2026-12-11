@@ -1,6 +1,8 @@
 //! Interactive `/provider` management panel with Provider, Accounts and Models
 //! pages, connection add/edit forms, live model fetching with search and
 //! multi-select, and model confirmation / connection testing.
+mod third_party;
+
 use crate::config;
 use crate::interactive_config::{self, Credential};
 use crate::session::Session;
@@ -380,6 +382,7 @@ const CONNECTION_PRESETS: &[ConnectionPreset] = &[
 struct ConnectionDraft {
     /// Existing provider ID when editing or adding models to a connected provider.
     existing_id: Option<String>,
+    catalog: Option<third_party::DraftDefaults>,
     name: String,
     protocol: Protocol,
     wire_protocol: String,
@@ -398,6 +401,7 @@ impl ConnectionDraft {
     fn blank(manual_model: bool) -> Self {
         Self {
             existing_id: None,
+            catalog: None,
             name: String::new(),
             protocol: Protocol::OpenAI,
             wire_protocol: Protocol::OpenAI.default_wire_protocol().to_owned(),
@@ -418,6 +422,7 @@ impl ConnectionDraft {
         };
         Self {
             existing_id: None,
+            catalog: None,
             name: preset.id.to_owned(),
             protocol: preset.default_protocol,
             wire_protocol: preset.default_protocol.default_wire_protocol().to_owned(),
@@ -448,6 +453,7 @@ impl ConnectionDraft {
         let wire_protocol = protocol.wire_protocol_from_provider(provider);
         Self {
             existing_id: Some(provider.id.clone()),
+            catalog: None,
             name: provider.name.clone(),
             protocol,
             wire_protocol,
@@ -475,6 +481,9 @@ impl ConnectionDraft {
     fn resolved_id(&self) -> String {
         if let Some(id) = &self.existing_id {
             return id.clone();
+        }
+        if let Some(defaults) = &self.catalog {
+            return defaults.id.clone();
         }
         slugify_provider_id(&self.name)
     }
@@ -734,9 +743,12 @@ enum View {
 enum OverviewItem<'a> {
     Connected(&'a ProviderConfig),
     Preset(&'static ConnectionPreset),
+    CatalogHeader,
+    CatalogEntry(&'a third_party::Entry),
 }
 
 struct PanelState {
+    third_party: third_party::Section,
     tab: Tab,
     view: View,
     providers: Vec<ProviderConfig>,
@@ -761,6 +773,7 @@ impl PanelState {
             .unwrap_or(0);
         Ok(Self {
             tab: Tab::Provider,
+            third_party: Default::default(),
             view: View::Overview,
             providers,
             active_provider_id: binding.provider_id.clone(),
@@ -776,6 +789,7 @@ impl PanelState {
 
     fn reload(&mut self, paths: &RuntimePaths, session: &Session) -> Result<()> {
         self.providers = load_enabled_providers(paths)?;
+        self.third_party = Default::default();
         let binding = session.binding_state();
         self.active_provider_id = binding.provider_id.clone();
         self.active_model_id = binding.model.clone();
@@ -824,6 +838,10 @@ impl PanelState {
         }
         for preset in presets {
             items.push(OverviewItem::Preset(preset));
+        }
+        items.push(OverviewItem::CatalogHeader);
+        if let Some(page) = self.third_party.page(&self.filter) {
+            items.extend(page.rows.into_iter().map(OverviewItem::CatalogEntry));
         }
         items
     }
@@ -911,6 +929,10 @@ fn provider_host(provider: &ProviderConfig) -> String {
         }
         return "built-in".into();
     }
+    address_host(raw).to_owned()
+}
+
+fn address_host(raw: &str) -> &str {
     let without_scheme = raw
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -921,9 +943,9 @@ fn provider_host(provider: &ProviderConfig) -> String {
         .unwrap_or(without_scheme);
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if host_port.is_empty() {
-        raw.to_owned()
+        raw
     } else {
-        host_port.to_owned()
+        host_port
     }
 }
 
@@ -1120,7 +1142,7 @@ fn render(state: &PanelState, cols: usize, rows: usize) -> (Vec<DisplayLine>, us
     let height = rows.max(12);
     match &state.view {
         View::Overview => match state.tab {
-            Tab::Provider => render_overview(state, width, height),
+            Tab::Provider => render_overview(state, cols.saturating_sub(1), rows),
             Tab::Accounts => render_accounts(state, width),
             Tab::Models => render_all_models(state, width, height),
         },
@@ -1139,20 +1161,27 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
     lines.extend(box_lines);
 
     let (connected, presets) = state.filtered_overview();
-    let total_selectable = connected.len() + presets.len();
+    let page = state.third_party.page(&state.filter);
+    let entries = page.as_ref().map(|p| p.rows.as_slice()).unwrap_or_default();
+    let catalog_header = connected.len() + presets.len();
+    let total_selectable = catalog_header + 1 + entries.len();
     let selected = state.selected.min(total_selectable.saturating_sub(1));
 
     // Build flat display rows with a marker indicating which rows are selectable.
     enum RowKind {
         Header(String),
-        Connected(usize, String, bool),
-        Preset(usize, String, bool),
+        Item(usize, String, bool),
     }
     let mut all_rows: Vec<RowKind> = Vec::new();
     let col_width = connected
         .iter()
         .map(|p| UnicodeWidthStr::width(p.name.as_str()) + 6)
         .chain(presets.iter().map(|p| UnicodeWidthStr::width(p.name) + 6))
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.provider.name.as_str()) + 6),
+        )
         .max()
         .unwrap_or(28)
         .clamp(24, 38);
@@ -1164,12 +1193,22 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 .iter()
                 .map(|p| UnicodeWidthStr::width(p.protocols_display)),
         )
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.protocol().label())),
+        )
         .max()
         .unwrap_or(0);
     let host_width = connected
         .iter()
         .map(|p| UnicodeWidthStr::width(provider_host(p).as_str()))
         .chain(presets.iter().map(|p| UnicodeWidthStr::width(p.host)))
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.host.as_str())),
+        )
         .max()
         .unwrap_or(0)
         .min(32);
@@ -1211,7 +1250,7 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 &details,
                 width,
             );
-            all_rows.push(RowKind::Connected(idx, line, is_sel));
+            all_rows.push(RowKind::Item(idx, line, is_sel));
             idx += 1;
         }
     }
@@ -1231,27 +1270,37 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 "",
                 width,
             );
-            all_rows.push(RowKind::Preset(idx, line, is_sel));
+            all_rows.push(RowKind::Item(idx, line, is_sel));
             idx += 1;
         }
+    }
+
+    let catalog_pos = all_rows.len();
+    let prefix = |idx| if idx == selected { ">   " } else { "    " };
+    let header = format!("{}{}", prefix(idx), state.third_party.header());
+    all_rows.push(RowKind::Item(idx, clipped(&header, width), idx == selected));
+    for entry in entries {
+        idx += 1;
+        let line = entry.line(prefix(idx), col_width, protocol_width, host_width, width);
+        all_rows.push(RowKind::Item(idx, line, idx == selected));
     }
 
     let selected_row_pos = all_rows
         .iter()
         .position(|r| match r {
-            RowKind::Connected(i, _, _) | RowKind::Preset(i, _, _) => *i == selected,
+            RowKind::Item(i, _, _) => *i == selected,
             RowKind::Header(_) => false,
         })
         .unwrap_or(0);
 
     let reserve = 4 + usize::from(state.notice.is_some());
-    let viewport = height.saturating_sub(lines.len() + reserve).max(3);
+    let viewport = height.saturating_sub(lines.len() + reserve).max(1);
     let max_start = all_rows.len().saturating_sub(viewport);
-    let start = if selected_row_pos < viewport {
-        0
-    } else {
-        (selected_row_pos + 1).saturating_sub(viewport).min(max_start)
-    };
+    let mut start = (selected_row_pos + 1).saturating_sub(viewport).min(max_start);
+    if page.is_some() && selected >= catalog_header {
+        // Keep the page in view, not a screenful of presets above its header.
+        start = start.max(catalog_pos.min(max_start));
+    }
     let end = (start + viewport).min(all_rows.len());
 
     let above = all_rows[..start]
@@ -1274,7 +1323,7 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
         for row in &all_rows[start..end] {
             match row {
                 RowKind::Header(text) => lines.push((clipped(text, width), TextStyle::Muted)),
-                RowKind::Connected(_, text, is_sel) | RowKind::Preset(_, text, is_sel) => {
+                RowKind::Item(_, text, is_sel) => {
                     lines.push((
                         text.clone(),
                         if *is_sel {
@@ -1301,8 +1350,14 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
     } else {
         "  [ ^a Add ] \u{b7} ^e Edit \u{b7} [ ^n Manual add ] \u{b7} ^d Delete \u{b7} up/dn select \u{b7} enter see its models \u{b7} tab change page \u{b7} esc close"
     };
-    lines.push((clipped(footer, width), TextStyle::Muted));
-    (lines, cursor_row, cursor_col)
+    let footer = page
+        .as_ref()
+        .map(third_party::Page::footer)
+        .unwrap_or_else(|| footer.into());
+    lines.push((clipped(&footer, width), TextStyle::Muted));
+    let overflow = lines.len().saturating_sub(height.max(1));
+    lines.drain(..overflow);
+    (lines, cursor_row.saturating_sub(overflow), cursor_col)
 }
 
 fn render_accounts(state: &PanelState, width: usize) -> (Vec<DisplayLine>, usize, usize) {
@@ -2172,6 +2227,10 @@ pub async fn run(paths: &RuntimePaths, session: &mut Session) -> Result<()> {
         let (lines, cursor_row, cursor_col) = render(&state, cols as usize, rows as usize);
         screen.draw(&lines, cursor_row, cursor_col)?;
 
+        if state.third_party.finish_if_ready(&state.providers).await {
+            continue;
+        }
+
         let Some(event) = reader.next(Duration::from_millis(100))? else {
             continue;
         };
@@ -2217,6 +2276,7 @@ fn handle_paste(state: &mut PanelState, text: &str) {
         View::Overview => match state.tab {
             Tab::Provider => {
                 state.filter.push_str(text);
+                state.third_party.set_page(0);
                 state.selected = 0;
             }
             Tab::Models => {
@@ -2408,38 +2468,36 @@ async fn handle_overview_key(
                 KeyCode::Down => {
                     state.selected = (selected + 1).min(total.saturating_sub(1));
                 }
-                KeyCode::Enter => {
-                    let action = match state.overview_items().get(selected) {
-                        Some(OverviewItem::Connected(p)) => Some(Ok(p.id.clone())),
-                        Some(OverviewItem::Preset(preset)) => Some(Err(*preset)),
-                        None => None,
-                    };
-                    match action {
-                        Some(Ok(provider_id)) => {
-                            state.view = View::ProviderModels(ProviderModelsState {
-                                provider_id,
-                                filter: String::new(),
-                                selected: 0,
-                                error: None,
-                            });
-                        }
-                        Some(Err(preset)) => {
-                            state.view = View::ConnectionForm(ConnectionFormState {
-                                draft: ConnectionDraft::from_preset(preset, false),
-                                field: FormField::Key,
-                                editing: false,
-                                error: None,
-                            });
-                        }
-                        None => {}
+                KeyCode::Left | KeyCode::Right => state.turn_catalog_page(code),
+                KeyCode::Enter => match state.overview_items().get(selected) {
+                    Some(OverviewItem::Connected(p)) => {
+                        state.view = View::ProviderModels(ProviderModelsState {
+                            provider_id: p.id.clone(),
+                            filter: String::new(),
+                            selected: 0,
+                            error: None,
+                        });
                     }
-                }
+                    Some(OverviewItem::Preset(preset)) => {
+                        state.view = View::ConnectionForm(ConnectionFormState {
+                            draft: ConnectionDraft::from_preset(preset, false),
+                            field: FormField::Key,
+                            editing: false,
+                            error: None,
+                        });
+                    }
+                    Some(OverviewItem::CatalogEntry(entry)) => state.view = entry.form(),
+                    Some(OverviewItem::CatalogHeader) => state.third_party.toggle(paths),
+                    None => {}
+                },
                 KeyCode::Backspace => {
                     state.filter.pop();
+                    state.third_party.set_page(0);
                     state.selected = 0;
                 }
                 KeyCode::Char(ch) => {
                     state.filter.push(ch);
+                    state.third_party.set_page(0);
                     state.selected = 0;
                 }
                 _ => {}
@@ -2566,6 +2624,10 @@ async fn handle_connection_form_key(
                         form.error = Some(format!("{error:#}"));
                     }
                 }
+                return Ok(Action::Continue);
+            }
+            if let Some(view) = form.draft.catalog_review() {
+                state.view = view;
                 return Ok(Action::Continue);
             }
             let draft = form.draft.clone();
@@ -3371,6 +3433,7 @@ mod tests {
     #[test]
     fn overview_renders_connected_and_add_a_connection_sections() {
         let state = PanelState {
+            third_party: Default::default(),
             tab: Tab::Provider,
             view: View::Overview,
             providers: vec![sample_provider(
@@ -3428,6 +3491,7 @@ mod tests {
             tab: Tab::Provider,
             view: View::Overview,
             providers: vec![responses, chat],
+            third_party: Default::default(),
             active_provider_id: "fixture-responses".into(),
             active_model_id: "model-0".into(),
             filter: "fixture".into(),
@@ -3631,6 +3695,7 @@ mod tests {
     #[test]
     fn fetched_models_key_handling_filters_selects_and_confirms() {
         let mut state = PanelState {
+            third_party: Default::default(),
             tab: Tab::Provider,
             view: View::FetchedModels(FetchedModelsState {
                 draft: ConnectionDraft::from_preset(&CONNECTION_PRESETS[0], false),

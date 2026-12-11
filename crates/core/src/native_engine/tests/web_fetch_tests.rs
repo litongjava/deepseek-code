@@ -103,6 +103,7 @@ impl Fixture {
             "prompt": prompt,
         });
         let provider = self.provider(window, max_tokens);
+        let settings = crate::config::WebFetchSettings::default();
         approved_auto_call(
             "WebFetch",
             &input,
@@ -112,8 +113,12 @@ impl Fixture {
                 input.clone(),
                 &provider,
                 None,
+                &settings,
+                None,
+                None,
                 Some((input["url"].as_str().unwrap(), true)),
                 crate::native_engine::request_options::RequestOptions::for_session(None),
+                false,
             ),
         )
         .await
@@ -165,6 +170,13 @@ async fn direct_fetches_negotiate_markdown() {
     assert_eq!(result["transport"], "plaintext_http");
     assert_eq!(result["warning"], "Fetched over unencrypted HTTP.");
     let pages = f.page_requests();
+    assert_eq!(
+        super::model_tool_output("WebFetch", &result.to_string()),
+        format!(
+            "URL: {}/pages/short\nWarning: Fetched over unencrypted HTTP.\n\n# 界🙂\n",
+            f.base
+        )
+    );
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0]["accept"], "text/markdown, text/html, */*");
     f.stop().await;

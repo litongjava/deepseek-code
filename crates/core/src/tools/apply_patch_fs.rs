@@ -431,7 +431,8 @@ pub(crate) fn preflight_patch(
 
     for operation in &patch.operations {
         match operation {
-            PatchOperation::Add { path, .. } => {
+            PatchOperation::Add { path, .. }
+                if !roots.resolve_patch_path(path)?.is_file() => {
                 let target = roots.resolve_new(path)?;
                 endpoints.push(Endpoint {
                     raw: path.clone(),
@@ -445,7 +446,9 @@ pub(crate) fn preflight_patch(
                     },
                 );
             }
-            PatchOperation::Update { path, .. } => {
+            PatchOperation::Add { path, .. }
+            | PatchOperation::Replace { path, .. }
+            | PatchOperation::Update { path, .. } => {
                 let file = roots.read_existing(path)?;
                 endpoints.push(Endpoint {
                     raw: path.clone(),
@@ -1047,11 +1050,11 @@ mod tests {
         let roots = TrustedRoots::new(&work, &[]).unwrap();
         let before = tree(temp.path());
 
-        let (_, message) = path_error(preflight_patch(
+        let plan = preflight_patch(
             &roots,
             &patch("*** Begin Patch\n*** Add File: existing.txt\n+x\n*** End Patch"),
-        ));
-        assert!(message.contains("already exists"), "{message}");
+        ).unwrap();
+        assert!(matches!(plan.changes.as_slice(), [DiskChange::Update { .. }]));
 
         let (_, message) = path_error(preflight_patch(
             &roots,

@@ -22,6 +22,13 @@ beforeEach(() => {
   vi.mocked(saveShellSettings).mockImplementation(async settings => ({ ...status, settings }));
 });
 
+it.each([['en', 'Built-in'], ['zh', '内置']])('labels the built-in shell in %s', async (language, label) => {
+  useUIStore.getState().setLanguage(language);
+  vi.mocked(getShellSettings).mockResolvedValue({ ...status, tool: { program: 'brush', source: 'builtin' } });
+  render(<ShellSettings />);
+  expect(await screen.findByText(`brush (${label})`, { exact: false })).toBeInTheDocument();
+});
+
 it('loads shared settings, selects a file and reads back saved values', async () => {
   vi.mocked(open).mockResolvedValue('D:\\Program Files\\Git\\bin\\bash.exe');
   render(<ShellSettings />);

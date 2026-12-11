@@ -231,6 +231,40 @@ const CHAT_HEADERS: &[u8] =
 const CHAT_TEXT: &str =
     "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n";
 const CHAT_DONE: &str = "data: [DONE]\n\n";
+
+#[tokio::test]
+async fn long_keep_alive_prelude_does_not_spend_the_content_retry_boundary() {
+    let prelude = format!("{}: split comment", ": keep-alive\r\n\r\n".repeat(5000));
+    let success = format!("{CHAT_TEXT}{CHAT_DONE}");
+    let (provider, requests, server) =
+        fixture(vec![(prelude, true), (success.clone(), false)]).await;
+    let (text, error) = collect(client(&provider, 0).await).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let parsed = crate::streaming::sse_parser::consume_sse_payloads(&text);
+    assert_eq!(
+        parsed.payloads,
+        crate::streaming::sse_parser::consume_sse_payloads(&success).payloads
+    );
+    assert!(parsed.remainder.is_empty());
+    server.abort();
+}
+
+#[test]
+fn content_bearing_counterparts_of_empty_deltas_still_block_replay() {
+    for event in [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}),
+        json!({"type":"response.output_item.added","item":{"type":"reasoning","encrypted_content":"opaque"}}),
+        json!({"type":"response.content_part.added","part":{"type":"output_text","text":" "}}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+        json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}),
+        json!({"type":"content_block_delta","delta":{"type":"signature_delta","signature":"sig"}}),
+    ] {
+        assert!(!empty_prelude_value(&event), "{event}");
+    }
+}
+
 const CHAT_TIMEOUT_EVENT: &str = "data: {\"error\":{\"type\":\"timeout\",\"message\":\"request timed out for https://user:fixture-secret@example.test/v1?api_key=fixture-secret\"}}\n\n";
 
 /// Raw loopback response. `stall` keeps the body open until the client's idle

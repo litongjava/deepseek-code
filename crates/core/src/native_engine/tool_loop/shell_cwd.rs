@@ -415,6 +415,38 @@ pub(super) fn shell_state_input(
 }
 
 impl ToolLoopExecutor {
+    /// Called between provider steps, never to admit a new turn. Do not treat
+    /// a permission error, a replaced folder, or a dangling link as removal.
+    pub(super) fn recover_removed_workspace(&mut self, iteration: usize) -> Option<String> {
+        use std::path::Path;
+        let workspace = Path::new(&self.workspace_cwd);
+        if iteration == 0
+            || !workspace.is_absolute()
+            || !std::fs::symlink_metadata(self.get_workspace_cwd())
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        let next = saved_shell_directory(self.shell_cwd_state_path().as_deref()).or_else(|| {
+            workspace
+                .ancestors()
+                .skip(1)
+                .find(|p| p.is_dir())?
+                .to_str()
+                .map(str::to_owned)
+        })?;
+        if self.fallback_cwd.is_some() {
+            self.fallback_cwd = Some(next);
+            return None;
+        }
+        if let Some(memory) = &mut self.file_memory {
+            memory.suspend_removed_workspace(workspace);
+        }
+        let notice = format!("<system-reminder>\nThe workspace was removed: {}. Tools now use {next} as their default directory for this turn. Directory permissions are unchanged.\n</system-reminder>", workspace.display());
+        self.fallback_cwd = Some(next);
+        Some(notice)
+    }
+
     fn shell_cwd_state_path(&self) -> Option<std::path::PathBuf> {
         let root = self
             .search_config_path
@@ -422,6 +454,19 @@ impl ToolLoopExecutor {
             .and_then(crate::data_layout::data_root_of)?;
         let session = self.conv_id.as_deref()?;
         Some(root.join("state/shell-cwd").join(session))
+    }
+
+    pub(super) fn shell_result_cwd(&self) -> String {
+        self.shell_cwd_batch
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|batch| batch.start_cwd.clone()))
+            .unwrap_or_else(|| {
+                read_shell_cwd_snapshot(
+                    self.shell_cwd_state_path().as_deref(),
+                    self.get_workspace_cwd(),
+                )
+            })
     }
 
     pub(super) fn begin_turn_shell_cwd_batch(&self, calls: &[PendingToolCall]) -> Option<TurnShellCwdGuard> {
@@ -765,20 +810,19 @@ pub(super) struct TurnShellCwdBatch {
     pub(super) outcomes: HashMap<String, ShellCwdCommitOutcome>,
 }
 
+fn saved_shell_directory(state_path: Option<&std::path::Path>) -> Option<String> {
+    let text = std::fs::read_to_string(state_path?).ok()?;
+    let saved = text.trim_start_matches('\u{feff}').trim();
+    let path = std::path::Path::new(saved);
+    (path.is_absolute() && path.is_dir()).then(|| saved.to_owned())
+}
+
 fn read_shell_cwd_snapshot(state_path: Option<&std::path::Path>, workspace_cwd: &str) -> String {
-    if let Some(saved) = state_path.and_then(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| text.trim_start_matches('\u{feff}').trim().to_owned())
-    }) {
-        if !saved.is_empty()
-            && std::path::Path::new(&saved).is_dir()
-            && crate::tools::is_shell_cwd_allowed(std::path::Path::new(&saved), workspace_cwd)
-        {
-            return saved;
-        }
-    }
-    workspace_cwd.to_owned()
+    saved_shell_directory(state_path)
+        .filter(|saved| {
+            crate::tools::is_shell_cwd_allowed(std::path::Path::new(saved), workspace_cwd)
+        })
+        .unwrap_or_else(|| workspace_cwd.to_owned())
 }
 
 impl TurnShellCwdBatch {

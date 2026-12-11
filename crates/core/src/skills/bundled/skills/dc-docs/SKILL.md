@@ -391,6 +391,14 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 - 需要诊断日志时，顶层支持 `--debug`（如 `api,mcp,permissions,cli`）和 `--debug-file PATH`；选取相关类别，分享前检查日志内容。
 - 宿主的工具名不能直接当作 dcl 的工具名。以目标版本实际提供的 CLI 帮助、注册表或工具定义为准；不要把尚在开发的工具能力写成已安装版本的能力。
 
+### 配置 WebFetch（外部 Reader 与 Playwright 无头 Chrome 回退）
+
+公网 HTTPS 页面直连遇到 403/429/5xx 或未渲染的前端模板壳时，`WebFetch` 会按顺序回退外部 Reader（默认内置 Jina Reader，自动读取 `JINA_API_KEY` 与 `DEEPSEEK_CODE_JINA_ENGINE`），全部失败后在 `fetch-playwright` 开启时（默认 `on`）自动通过 Playwright 驱动本机无头 Chrome 重试。多个 `dcl`/`dcd` 进程共用 `<DATA_DIR>/state/webfetch-playwright/` 下的单个共享守护进程及 `<DATA_DIR>/cache/webfetch-chrome-profile/` 持久化 Profile（复用站点缓存，空闲默认 5 分钟自动退出）。
+
+- 开关切换：REPL 内 `/config fetch-playwright on|off`，或在 `/config` 面板中切换 `Web fetch Playwright`；环境变量 `DEEPSEEK_CODE_WEBFETCH_PLAYWRIGHT=0|1` 可临时覆盖。
+- 依赖要求：本机需安装 Node.js、Chrome 以及 `playwright-core`（如 `npm i -g playwright-core`）；自定义 Chrome 路径可用 `webFetch.chromePath` 或 `DEEPSEEK_CODE_WEBFETCH_CHROME_PATH`，空闲时长可用 `DEEPSEEK_CODE_WEBFETCH_PLAYWRIGHT_IDLE_MS`。
+- `<DATA_DIR>/config/settings.json` 可配置有序 `webFetch.readers` 链（支持 `jina`、`firecrawl`、`prefix`）。`WebFetch` 同时支持抓取 `application/pdf`（20 MiB 上限，自动提字并对扫描版复用本地 OCR）。
+
 ### 配置 MCP 服务
 
 全局配置位于 §7 数据目录根的 `mcp-servers.json`，CLI 与 Desktop 共用。用 `"$DCL" mcp --help` 查 `hosts/list/add/remove/restart` 及相应子命令帮助。优先用 CLI 修改；`mcp add` 只写配置。修改后在下一轮检查加载情况，不支持热加载的构建需重开会话。`/doctor` 仅在 REPL 内可用。

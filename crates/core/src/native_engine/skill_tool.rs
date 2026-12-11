@@ -86,7 +86,10 @@ impl ToolLoopExecutor {
             RuntimePaths::new(root.to_path_buf())?,
             Arc::new(EnvironmentCredentials),
         )?;
-        let mut skills = crate::services::plugins::skill_commands(&context)?;
+        let mut skills = crate::services::plugins::skill_commands_for_workspace(
+            &context,
+            Some(Path::new(&self.workspace_cwd)),
+        )?;
         crate::skills::SkillsManager::with_path(root.join("skills")).ensure_installed()?;
         skills.extend(crate::skills::discovery::discover(
             root,

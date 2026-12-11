@@ -173,9 +173,10 @@ impl SkillsManager {
             return Ok(skills);
         }
 
+        let allow_links = source == SkillSource::User;
         for entry in WalkDir::new(base_path)
             .max_depth(3)
-            .follow_links(false)
+            .follow_links(allow_links)
             .into_iter()
             .filter_entry(|e| base_path != self.skills_dir || bundled_install::visible_entry(e))
         {
@@ -186,7 +187,9 @@ impl SkillsManager {
 
             let path = entry.path();
             if entry.file_type().is_file() && path.file_name().map(|n| n == "SKILL.md").unwrap_or(false) {
-                editing::safe_existing(base_path, path)?;
+                if !allow_links {
+                    editing::safe_existing(base_path, path)?;
+                }
                 if let Some(skill) = self.parse_skill_file(path, &source)? {
                     skills.push(skill);
                 }

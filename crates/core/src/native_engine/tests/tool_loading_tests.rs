@@ -137,24 +137,185 @@ fn the_request_carries_only_the_core_tools_by_default() {
 }
 
 #[test]
-fn a_non_interactive_executor_is_not_offered_ask_user_question() {
+fn file_editing_guidance_tracks_the_request_tools_and_cache_boundaries() {
+    use crate::services::customization::{EditToolProfile, PromptMode, SystemPrompt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut executor = executor(dir.path());
+    let custom = "Keep this literal {file_editing}.";
+    let template = |mode| {
+        crate::prompt::compose_request_template(
+            None,
+            &SystemPrompt {
+                mode,
+                text: custom.into(),
+            },
+            &Default::default(),
+            "星河 Assistant",
+        )
+    };
+    let (system, slot) = template(PromptMode::Append);
+    executor.system_prompt = Some(system);
+    executor.file_editing_slot = slot;
+    for (profile, allowed, expected) in [
+        (
+            EditToolProfile::ApplyPatch,
+            None,
+            "ApplyPatch (Add File) to create and ApplyPatch (Update File)",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            None,
+            "Write to create and Read, then Edit",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            Some(vec!["Write".into()]),
+            "use Write to create a file",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            Some(vec!["Edit".into()]),
+            "Read, then Edit to update",
+        ),
+        (
+            EditToolProfile::ApplyPatch,
+            Some(vec!["Read".into()]),
+            "report the needed change",
+        ),
+    ] {
+        executor = executor
+            .with_edit_tool_profile(profile)
+            .with_allowed_tools(allowed);
+        let request = executor.prepare_request().unwrap();
+        let system = request.system_prompt.unwrap();
+        let blocks = crate::prompt::cache_blocks(&system).unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b.1).collect::<Vec<_>>(),
+            [true, true, true, true, false]
+        );
+        assert!(blocks[1].0.contains(expected), "{expected}");
+        assert_eq!(blocks[4].0, custom);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|b| b.0.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            system
+        );
+        for name in ["ApplyPatch", "Edit", "Write"] {
+            let mentioned = system
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == name);
+            assert_eq!(
+                mentioned,
+                request.tools.iter().any(|t| t.name == name),
+                "{profile:?} {name}"
+            );
+        }
+        assert_eq!(
+            executor.prepare_request().unwrap().system_prompt.as_deref(),
+            Some(system.as_str())
+        );
+    }
+    let (system, slot) = template(PromptMode::Replace);
+    assert!(slot.is_none());
+    assert_eq!(system, custom);
+}
+
+#[test]
+fn a_non_interactive_executor_keeps_the_question_tool_and_reports_no_user() {
     let temp = tempfile::tempdir().unwrap();
+    let interactive = executor(temp.path());
     let executor = executor(temp.path()).with_permission_host(false);
-    let names = names(&executor);
-    assert!(
-        !names.contains(&"AskUserQuestion".to_owned()),
-        "the tool can only time out here: {names:?}"
+    assert!(names(&executor).contains(&"AskUserQuestion".to_owned()));
+    assert_eq!(
+        serde_json::to_value(executor.tool_definitions().unwrap()).unwrap(),
+        serde_json::to_value(interactive.tool_definitions().unwrap()).unwrap()
     );
-    assert!(
-        !names.contains(&"ToolLoad".to_owned())
-            || loadable_reminder(&executor)
-                .is_none_or(|reminder| !reminder.contains("AskUserQuestion")),
-        "ToolLoad must not offer the question tool: {:?}",
-        loadable_reminder(&executor)
-    );
-    let prompt = executor.request_system_prompt().unwrap();
+    let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
     assert!(prompt.contains("# Interactive user"));
     assert!(prompt.contains("- Interactive user: no (do not call AskUserQuestion)"));
+}
+
+#[test]
+fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
+    use crate::permissions::PermissionMode::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    executor.reasoning_mode = ReasoningMode::Deep;
+    for (mode, asks_with_host) in [
+        (AskPermissions, true),
+        (AcceptEdits, true),
+        (PlanMode, true),
+        (Auto, false),
+        (BypassPermissions, false),
+        (DontAsk, false),
+    ] {
+        executor.permission_manager.as_ref().unwrap().set_mode(mode);
+        for host in [true, false] {
+            executor.permission_host_available = host;
+            executor.apply_reasoning_prompt();
+            let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+            let expected = if host && asks_with_host {
+                "You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding."
+            } else {
+                "You are in deep reasoning mode. There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
+            };
+            assert_eq!(
+                prompt.lines().next(),
+                Some(expected),
+                "{mode:?} host={host}"
+            );
+            assert_eq!(prompt.matches("You are in deep reasoning mode.").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
+    use crate::permissions::PermissionMode::{AskPermissions, DontAsk};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    let manager = executor.permission_manager.clone().unwrap();
+    let base = crate::prompt::compose_system_prompt_in(None, PromptProfile::Code);
+    executor.system_prompt = Some(base.clone());
+    executor.reasoning_mode = ReasoningMode::Deep;
+    manager.set_mode(AskPermissions);
+    executor.apply_reasoning_prompt();
+    let asking = executor.prepare_request().unwrap().system_prompt.unwrap();
+    manager.set_mode(DontAsk);
+    assert_eq!(
+        executor.prepare_request().unwrap().system_prompt.unwrap(),
+        asking
+    );
+
+    executor.apply_reasoning_prompt();
+    let unattended = executor.prepare_request().unwrap().system_prompt.unwrap();
+    let (old_prefix, old_tail) = crate::prompt::split_tail(&asking).unwrap();
+    let (new_prefix, new_tail) = crate::prompt::split_tail(&unattended).unwrap();
+    assert_eq!(old_prefix, base);
+    assert_eq!(new_prefix, base);
+    assert!(old_tail.contains("MUST ask for user confirmation"));
+    assert!(new_tail.contains("There is no confirmation step"));
+    assert!(!new_tail.contains(&old_tail));
+    executor.apply_reasoning_prompt();
+    assert_eq!(
+        executor.prepare_request().unwrap().system_prompt.unwrap(),
+        unattended
+    );
+
+    for mode in [ReasoningMode::Quick, ReasoningMode::Standard] {
+        executor.reasoning_mode = mode;
+        executor.apply_reasoning_prompt();
+        assert_eq!(
+            executor.prepare_request().unwrap().system_prompt.unwrap(),
+            base
+        );
+    }
 }
 
 #[tokio::test]

@@ -223,6 +223,55 @@ fn session_id(output: &std::process::Output, data: &Path) -> String {
         .expect("a session row")
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_missing_command_reminder_survives_resume_and_ignores_other_failures() {
+    let call = |shell, command| ("Bash", json!({"shell": shell, "command": command}));
+    let env = start(vec![call("brush", "b3-absent-first")]).await;
+    let first = run(&env, "Run the first command", &["bypassPermissions"]).await;
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let id = session_id(&first, &env.data);
+    let first_reply = last_tool_output(&env.fixture.requests.lock().unwrap()[1]).unwrap();
+    assert!(first_reply.contains("<system-reminder>b3-absent-first is not installed."), "{first_reply}");
+
+    // A fresh process, same session shard. Exercise both real shell wordings.
+    let next = start(vec![
+        call("bash", "b3-absent-first"),
+        call("bash", "b3-absent-second"),
+        call("brush", "false"),
+    ]).await;
+    let resumed_env = Env { data: env.data.clone(), workspace: env.workspace.clone(), ..next };
+    let second = run(&resumed_env, "Run the next commands", &["bypassPermissions", "--resume", &id]).await;
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    let requests = resumed_env.fixture.requests.lock().unwrap();
+    let outputs: Vec<_> = requests.iter().skip(1).map(|r| last_tool_output(r).unwrap()).collect();
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    assert!(outputs[0].contains("command not found") && !outputs[0].contains("is not installed"), "{}", outputs[0]);
+    assert!(outputs[1].contains("<system-reminder>b3-absent-second is not installed."), "{}", outputs[1]);
+    assert!(!outputs[2].contains("is not installed"), "{}", outputs[2]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_rg_missing_command_reminder_uses_the_shell_that_ran() {
+    // Identical diagnostics can come from a script even when the caller has rg.
+    // Do not depend on whether the test host installed an external executable.
+    let diagnostic = "printf 'bash: line 1: rg: command not found\\n' >&2; exit 127";
+    let env = start(vec![
+        ("Bash", json!({"shell":"brush", "command":diagnostic})),
+        ("Bash", json!({"shell":"bash", "command":diagnostic})),
+    ])
+    .await;
+    let output = run(&env, "Check the rg diagnostics", &["bypass"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    let brush = last_tool_output(&requests[1]).unwrap();
+    let bash = last_tool_output(&requests[2]).unwrap();
+    assert!(brush.contains("rg: command not found"), "{brush}");
+    assert!(!brush.contains("rg is not installed"), "{brush}");
+    assert!(bash.contains("<system-reminder>rg is not installed."), "{bash}");
+}
+
 const MIXED_PATCH: &str = "\
 *** Begin Patch
 *** Add File: sub/added.txt
@@ -245,6 +294,18 @@ fn write_mixed_tree(workspace: &Path) {
     std::fs::write(workspace.join("edit.txt"), "one\ntwo\n").unwrap();
     std::fs::write(workspace.join("del.txt"), "gone\n").unwrap();
     std::fs::write(workspace.join("move.txt"), "old\n").unwrap();
+}
+
+#[tokio::test]
+async fn namespaced_direct_read_resolves_once_and_unknown_still_fails() {
+    let args = json!({"file_path":"a.txt"});
+    let env = start(vec![("functions.Read", args.clone()), ("functions.functions.Read", args)]).await;
+    std::fs::write(env.workspace.join("a.txt"), "direct sentinel").unwrap();
+    let output = run(&env, "read the file", &["bypass"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    assert!(last_tool_output(&requests[1]).unwrap().contains("direct sentinel"));
+    assert!(last_tool_output(&requests[2]).unwrap().contains("Unknown tool: functions.Read"));
 }
 
 #[tokio::test]
@@ -283,6 +344,28 @@ async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+}
+
+#[tokio::test]
+async fn both_full_replacement_forms_require_a_read_and_apply_as_one_update() {
+    for delete in ["", "*** Delete File: edit.txt\n"] {
+        let patch = json!({"patch":format!("*** Begin Patch\n{delete}*** Add File: edit.txt\n+replacement\n*** End Patch")});
+        let env = start(vec![
+            ("ApplyPatch", patch.clone()),
+            ("Read", json!({"file_path":"edit.txt"})),
+            ("ApplyPatch", patch),
+        ]).await;
+        let path = env.workspace.join("edit.txt");
+        std::fs::write(&path, "original sentinel\n").unwrap();
+        tool_loading::enable(&env.data, &["ApplyPatch"]);
+        let output = run(&env, "replace edit.txt", &["bypass"]).await;
+        assert!(output.status.success());
+        let requests = env.fixture.requests.lock().unwrap();
+        assert!(last_tool_output(&requests[1]).unwrap().contains("Call Read"));
+        assert!(last_tool_output(&requests[2]).unwrap().contains("original sentinel"));
+        assert!(last_tool_output(&requests[3]).unwrap().contains("1 updated"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement\n");
+    }
 }
 
 #[tokio::test]

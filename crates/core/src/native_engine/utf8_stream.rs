@@ -5,6 +5,7 @@ use futures::{Stream, StreamExt};
 /// Surface gateway error bodies instead of silently treating JSON/HTML as SSE.
 pub(super) fn response(
     mut response: reqwest::Response,
+    idle: super::stream_retry::BodyIdle,
 ) -> impl Stream<Item = Result<String>> + Send {
     async_stream::try_stream! {
         let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
@@ -23,7 +24,7 @@ pub(super) fn response(
             let detail = crate::performance::safe_remote_error(&body, &content_type);
             Err(anyhow::anyhow!("Expected an SSE model response, received HTTP {status} ({media_type}). {detail}"))?;
         }
-        let stream = decode(response.bytes_stream());
+        let stream = decode(idle.bytes(response));
         futures::pin_mut!(stream);
         while let Some(chunk) = stream.next().await {
             yield chunk?;
@@ -31,11 +32,10 @@ pub(super) fn response(
     }
 }
 
-pub(super) fn decode<S, B, E>(stream: S) -> impl Stream<Item = Result<String>> + Send
+pub(super) fn decode<S, B>(stream: S) -> impl Stream<Item = Result<String>> + Send
 where
-    S: Stream<Item = std::result::Result<B, E>> + Send,
+    S: Stream<Item = Result<B>> + Send,
     B: AsRef<[u8]> + Send,
-    E: std::error::Error + Send + Sync + 'static,
 {
     async_stream::try_stream! {
         futures::pin_mut!(stream);
@@ -70,7 +70,7 @@ mod tests {
             let chunks = source
                 .as_bytes()
                 .chunks(width)
-                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()));
+                .map(|chunk| Ok(chunk.to_vec()));
             let decoded = decode(futures::stream::iter(chunks));
             futures::pin_mut!(decoded);
             let mut output = String::new();
@@ -80,7 +80,7 @@ mod tests {
             assert_eq!(output, source, "chunk width {width}");
         }
         for bytes in [vec![0xe4, 0xb8], vec![0xff]] {
-            let decoded = decode(futures::stream::iter([Ok::<_, std::io::Error>(bytes)]));
+            let decoded = decode(futures::stream::iter([Ok(bytes)]));
             futures::pin_mut!(decoded);
             assert!(decoded.next().await.unwrap().is_err());
         }

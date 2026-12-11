@@ -187,6 +187,91 @@ pub fn banner(model: &str, workspace: &std::path::Path) -> String {
 pub const WEB_SEARCH_STARTUP_REMINDER: &str =
     "Web search not configured \u{b7} run /search-config to set up DeepSeek, OpenAI, or Anthropic";
 
+/// Wraps a comma-separated list of names into lines of at most `max_width`
+/// characters, prefixing the first line with `first_prefix` and continuation
+/// lines with `cont_prefix`.
+fn wrap_comma_names(
+    names: &[String],
+    first_prefix: &str,
+    cont_prefix: &str,
+    max_width: usize,
+) -> Vec<String> {
+    let limit = max_width.max(first_prefix.len() + 12);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for (idx, raw) in names.iter().enumerate() {
+        let name: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let sep = if idx + 1 < names.len() { ", " } else { "" };
+        let token = format!("{name}{sep}");
+        let prefix = if lines.is_empty() {
+            first_prefix
+        } else {
+            cont_prefix
+        };
+        if current.is_empty() {
+            current.push_str(prefix);
+            current.push_str(&token);
+        } else if current.chars().count() + token.chars().count() <= limit {
+            current.push_str(&token);
+        } else {
+            lines.push(current.trim_end().to_owned());
+            current = format!("{cont_prefix}{token}");
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current.trim_end().to_owned());
+    }
+    lines
+}
+
+/// Formats the startup MCP and Skills summary printed below the welcome banner
+/// and above `System Reminder`. Always displays both counts using symmetrical
+/// singular/plural labels (`1 mcp loaded` / `0 mcps loaded` / `2 mcps loaded`,
+/// `1 skill loaded` / `0 skills loaded` / `8 skills loaded`) and lists all
+/// loaded names comma-separated with automatic line wrapping.
+pub fn startup_loaded_summary(mcps: &[String], skills: &[String], width: usize) -> String {
+    let mcp_heading = if mcps.len() == 1 {
+        "1 mcp loaded".to_owned()
+    } else {
+        format!("{} mcps loaded", mcps.len())
+    };
+    let skill_heading = if skills.len() == 1 {
+        "1 skill loaded".to_owned()
+    } else {
+        format!("{} skills loaded", skills.len())
+    };
+    let plain = screen_reader() || std::env::var_os("NO_COLOR").is_some();
+    let format_section = |heading: &str, items: &[String]| -> String {
+        if plain {
+            let mut out = format!("{heading}\n");
+            for line in wrap_comma_names(items, "- ", "  ", width) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            return out;
+        }
+        use crossterm::style::{Attribute, ResetColor, SetAttribute, SetForegroundColor};
+        let muted = SetForegroundColor(style::muted());
+        let mut out = format!(
+            " {}{heading}{}\n",
+            SetAttribute(Attribute::Bold),
+            SetAttribute(Attribute::Reset),
+        );
+        for line in wrap_comma_names(items, " - ", "   ", width) {
+            out.push_str(&format!("{muted}{line}{ResetColor}\n"));
+        }
+        out
+    };
+    format!(
+        "{}\n{}",
+        format_section(&mcp_heading, mcps),
+        format_section(&skill_heading, skills),
+    )
+}
+
 /// Formats one or more startup `System Reminder` bullet lines printed below
 /// the interactive welcome banner.
 pub fn startup_system_reminder(items: &[&str]) -> Option<String> {
@@ -500,6 +585,26 @@ pub(crate) fn print_recorded_rows(text: &str) -> std::io::Result<()> {
     print_local(text, false)
 }
 
+/// Writes a queued user prompt in the standard `❯ ...` format and retains the
+/// exact rows in scrollback, matching `TerminalInput::frontend_prompt`.
+pub(crate) fn print_recorded_prompt(text: &str) -> std::io::Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Ok(());
+    }
+    release_handoff();
+    let mut history = scrollback::Scrollback::handoff();
+    let mut out = crate::terminal_output::stderr_locked();
+    prompt_display::write_recorded(
+        &mut out,
+        &mut history,
+        text,
+        size().0.saturating_sub(1) as usize,
+        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
+    )?;
+    out.flush()
+}
+
 fn print_local(text: &str, wrap: bool) -> std::io::Result<()> {
     use std::io::Write;
     release_handoff();
@@ -618,5 +723,39 @@ mod startup_reminder_tests {
         let mut missing_model = complete.clone();
         missing_model.model.clear();
         assert!(web_search_startup_reminder(&missing_model).is_some());
+    }
+
+    #[test]
+    fn startup_loaded_summary_uses_singular_plural_and_wraps_all_names() {
+        let zero = super::startup_loaded_summary(&[], &[], 80);
+        assert!(zero.contains("0 mcps loaded"), "{zero}");
+        assert!(zero.contains("0 skills loaded"), "{zero}");
+        assert!(
+            !zero.contains("- "),
+            "empty lists should have no bullet line: {zero}"
+        );
+
+        let one = super::startup_loaded_summary(&["aoci".into()], &["dc-docs".into()], 80);
+        assert!(one.contains("1 mcp loaded"), "{one}");
+        assert!(one.contains("- aoci"), "{one}");
+        assert!(one.contains("1 skill loaded"), "{one}");
+        assert!(one.contains("- dc-docs"), "{one}");
+
+        let many_skills: Vec<String> = (1..=8).map(|i| format!("skill-name-{i}")).collect();
+        let multi = super::startup_loaded_summary(
+            &["aoci".into(), "browser".into()],
+            &many_skills,
+            40,
+        );
+        assert!(multi.contains("2 mcps loaded"), "{multi}");
+        assert!(multi.contains("aoci, browser"), "{multi}");
+        assert!(multi.contains("8 skills loaded"), "{multi}");
+        for name in &many_skills {
+            assert!(multi.contains(name), "missing {name} in:\n{multi}");
+        }
+        assert!(
+            multi.lines().count() > 6,
+            "narrow width should wrap skills across multiple lines:\n{multi}"
+        );
     }
 }

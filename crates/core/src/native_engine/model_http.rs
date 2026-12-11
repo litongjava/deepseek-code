@@ -322,7 +322,10 @@ mod tests {
         let client = streaming_client_with_idle(idle, Redirect::None).unwrap();
         let started = std::time::Instant::now();
         let response = client.post(&base).body("{}").send().await.unwrap();
-        let mut stream = Box::pin(super::super::utf8_stream::response(response));
+        let mut stream = Box::pin(super::super::utf8_stream::response(
+            response,
+            Default::default(),
+        ));
         let mut decoded = String::new();
         while let Some(chunk) = stream.next().await {
             decoded.push_str(&chunk.unwrap());

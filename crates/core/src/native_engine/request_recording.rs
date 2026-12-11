@@ -541,7 +541,9 @@ pub async fn send(
     if options.recording.is_some() {
         // These are reqwest/hyper's defaults for the byte bodies used by model
         // clients. Making them explicit lets the record include wire headers.
-        use reqwest::header::{HeaderValue, ACCEPT, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+        use reqwest::header::{
+            HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
+        };
         let host = request
             .url()
             .host_str()
@@ -557,6 +559,11 @@ pub async fn send(
         headers
             .entry(ACCEPT)
             .or_insert(HeaderValue::from_static("*/*"));
+        // reqwest negotiates the codecs enabled in core's Cargo.toml after
+        // build_split. Preserve an explicit provider override.
+        headers
+            .entry(ACCEPT_ENCODING)
+            .or_insert(HeaderValue::from_static("gzip,deflate,br"));
         if let Some(host) = host.and_then(|host| HeaderValue::from_str(&host).ok()) {
             headers.entry(HOST).or_insert(host);
         }

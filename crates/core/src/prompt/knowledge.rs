@@ -1,11 +1,46 @@
 use super::{frozen_reminder, set_changes, store_frozen_reminder};
+use crate::tools::ToolDefinition;
 use crate::{project_knowledge as knowledge, session_files as files};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Turn {
-    pub block: Option<String>,
+    scan: Option<knowledge::Scan>,
+    block_path: PathBuf,
+    hints_path: PathBuf,
     pub changes: Vec<String>,
-    pub hints: Option<knowledge::CardHints>,
+}
+
+impl Turn {
+    /// Resolve editors only for a new, nonempty prefix, after the executor's
+    /// tool catalog has applied the session profile and agent restrictions.
+    pub(crate) fn finish(
+        self,
+        tools: impl FnOnce() -> anyhow::Result<Vec<ToolDefinition>>,
+    ) -> anyhow::Result<(Option<String>, Option<knowledge::CardHints>)> {
+        let block = match frozen_reminder(&self.block_path) {
+            // A disabled session must not send an earlier opt-in's frozen block.
+            Some(saved) => saved.filter(|_| self.scan.is_some()),
+            None => {
+                let block = match &self.scan {
+                    Some(s) if s.overview.is_some() || !s.cards.is_empty() => {
+                        let editors = super::file_editing::instruction(&tools()?);
+                        let text =
+                            knowledge::render_with_editors(s.overview.as_ref(), &s.cards, editors)
+                                .text;
+                        Some(format!("<system-reminder>\n{text}\n</system-reminder>"))
+                    }
+                    _ => None,
+                };
+                store_frozen_reminder(&self.block_path, &block);
+                block
+            }
+        };
+        let hints = self
+            .scan
+            .filter(|s| !s.cards.is_empty())
+            .map(|s| knowledge::CardHints::load(s, self.hints_path));
+        Ok((block, hints))
+    }
 }
 
 /// Only the block is frozen forever. The change baseline advances on real user
@@ -18,33 +53,16 @@ pub(crate) fn prepare(
     observe_changes: bool,
 ) -> Turn {
     let scan = workspace.filter(|_| enabled).map(knowledge::scan);
-    let path = files::environment_file(root, session, files::KNOWLEDGE_BLOCK);
-    let block = frozen_reminder(&path).unwrap_or_else(|| {
-        let block = scan
-            .as_ref()
-            .filter(|s| s.overview.is_some() || !s.cards.is_empty())
-            .map(|s| {
-                let text = knowledge::render(s.overview.as_ref(), &s.cards);
-                format!("<system-reminder>\n{text}\n</system-reminder>")
-            });
-        store_frozen_reminder(&path, &block);
-        block
-    });
     let changes = scan
         .as_ref()
         .filter(|_| observe_changes)
         .map(|scan| changes(root, session, scan))
         .unwrap_or_default();
-    let hints = scan.filter(|s| !s.cards.is_empty()).map(|s| {
-        knowledge::CardHints::load(
-            s,
-            files::environment_file(root, session, files::KNOWLEDGE_HINTS),
-        )
-    });
     Turn {
-        block,
+        scan,
+        block_path: files::environment_file(root, session, files::KNOWLEDGE_BLOCK),
+        hints_path: files::environment_file(root, session, files::KNOWLEDGE_HINTS),
         changes,
-        hints,
     }
 }
 
@@ -92,4 +110,58 @@ fn changes(root: &Path, session: &str, scan: &knowledge::Scan) -> Vec<String> {
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_omits_project_knowledge_block_changes_and_hints() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = crate::services::session_messages::context(root.path()).unwrap();
+        let cards = ws.path().join(".agents/knowledge");
+        std::fs::create_dir_all(&cards).unwrap();
+        let card = |name| {
+            std::fs::write(
+                cards.join(format!("{name}.md")),
+                format!("---\nname: {name}\ndescription: Routes\npaths: src/**\n---\n"),
+            )
+            .unwrap();
+        };
+        card("routes");
+        let turn = |id| {
+            prepare(
+                root.path(),
+                id,
+                Some(ws.path()),
+                knowledge::enabled(&ctx),
+                true,
+            )
+        };
+        let assert_off = |id| {
+            let t = turn(id);
+            assert!(t.changes.is_empty());
+            assert!(matches!(
+                t.finish(|| panic!("no catalog needed")).unwrap(),
+                (None, None)
+            ));
+        };
+        assert_off("default");
+        knowledge::set_enabled(&ctx, true).unwrap();
+        let (frozen, hints) = turn("opt-in").finish(|| Ok(Vec::new())).unwrap();
+        assert!(frozen.is_some() && hints.is_some());
+        card("new");
+        knowledge::set_enabled(&ctx, false).unwrap();
+        assert_off("opt-in");
+        knowledge::set_enabled(&ctx, true).unwrap();
+        assert_eq!(
+            turn("opt-in")
+                .finish(|| panic!("already frozen"))
+                .unwrap()
+                .0,
+            frozen
+        );
+    }
 }

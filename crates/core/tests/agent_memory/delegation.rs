@@ -279,9 +279,8 @@ async fn run_case(cancel: bool, team: bool) {
     server.abort();
 }
 
-/// The main session has no WebFetch definition. It starts the web-fetch agent
-/// without run_in_background and gets the answer in the same turn, and the
-/// child's only tool is WebFetch.
+/// The main session can fetch directly or delegate. Delegation without
+/// run_in_background returns in the same turn with only WebFetch in the child.
 #[tokio::test]
 async fn web_fetch_agent_gets_only_web_fetch_and_answers_in_the_same_turn() {
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
@@ -290,16 +289,11 @@ async fn web_fetch_agent_gets_only_web_fetch_and_answers_in_the_same_turn() {
     let captured = seen.clone();
     let app = axum::Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
             let captured = captured.clone();
             async move {
                 let messages = body["messages"].as_array().unwrap();
-                let child = messages.iter().any(|m| {
-                    m["role"] == "system"
-                        && m["content"]
-                            .as_str()
-                            .is_some_and(|text| text.contains("Child session ID:"))
-                });
+                let child = headers.contains_key("x-parent-session-id");
                 let names = body["tools"]
                     .as_array()
                     .into_iter()
@@ -386,9 +380,10 @@ async fn web_fetch_agent_gets_only_web_fetch_and_answers_in_the_same_turn() {
     let answer = answer.expect("an Agent result");
     assert!(answer.contains("page answer"), "{answer}");
     let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|(child, _)| *child).collect::<Vec<_>>(), [false, true, false]);
     let (_, main) = seen.iter().find(|(child, _)| !child).unwrap();
     assert!(main.contains(&"Agent".to_owned()), "{main:?}");
-    assert!(!main.contains(&"WebFetch".to_owned()), "{main:?}");
+    assert!(main.contains(&"WebFetch".to_owned()), "{main:?}");
     let (_, child) = seen.iter().find(|(child, _)| *child).unwrap();
     assert_eq!(child, &["WebFetch"]);
 }

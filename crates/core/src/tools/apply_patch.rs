@@ -80,6 +80,7 @@ impl ParsedPatch {
             .iter()
             .flat_map(|operation| match operation {
                 PatchOperation::Add { path, .. }
+                | PatchOperation::Replace { path, .. }
                 | PatchOperation::Update { path, .. }
                 | PatchOperation::Delete { path } => vec![path.clone()],
                 PatchOperation::Move { from, to, .. } => vec![from.clone(), to.clone()],
@@ -100,6 +101,11 @@ pub(crate) struct ParsedPatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PatchOperation {
     Add {
+        path: String,
+        contents: Vec<u8>,
+    },
+    /// An adjacent Delete + Add requires an existing file, unlike a bare Add.
+    Replace {
         path: String,
         contents: Vec<u8>,
     },
@@ -199,10 +205,13 @@ pub(crate) fn parse_patch(patch: &str) -> Result<ParsedPatch, PatchError> {
             if !added.is_empty() {
                 contents.push('\n');
             }
-            operations.push(PatchOperation::Add {
-                path,
-                contents: contents.into_bytes(),
-            });
+            let contents = contents.into_bytes();
+            if matches!(operations.last(), Some(PatchOperation::Delete { path: old }) if old == &path) {
+                operations.pop();
+                operations.push(PatchOperation::Replace { path, contents });
+            } else {
+                operations.push(PatchOperation::Add { path, contents });
+            }
             continue;
         }
         if let Some(raw_path) = line.strip_prefix(UPDATE_FILE_PREFIX) {
@@ -376,6 +385,7 @@ fn validate_target_paths(operations: &[PatchOperation]) -> Result<(), PatchError
     for operation in operations {
         let targets: Vec<(&str, &'static str)> = match operation {
             PatchOperation::Add { path, .. } => vec![(path.as_str(), "Add File")],
+            PatchOperation::Replace { path, .. } => vec![(path.as_str(), "Delete + Add File")],
             PatchOperation::Update { path, .. } => vec![(path.as_str(), "Update File")],
             PatchOperation::Delete { path } => vec![(path.as_str(), "Delete File")],
             PatchOperation::Move { from, to, .. } => {
@@ -457,7 +467,7 @@ pub(crate) enum PlannedChange {
 /// Compute byte-level changes from the supplied in-memory state.
 ///
 /// Preflight is explicit:
-/// - Add fails when the target already exists.
+/// - Add supplies the full new contents. A preceding Delete requires the target to exist.
 /// - Delete, Update and Move source fail when the source does not exist.
 /// - Move fails when the destination already exists.
 /// - Any failure returns no plan, so callers cannot apply a partial result.
@@ -468,16 +478,17 @@ pub(crate) fn plan_patch(
     let mut changes = Vec::with_capacity(patch.operations.len());
     for operation in &patch.operations {
         match operation {
-            PatchOperation::Add { path, contents } => {
-                if inputs.contains(path) {
-                    return Err(PatchError::Conflict {
-                        path: path.clone(),
-                        message: "Add File target already exists in the supplied state".into(),
-                    });
-                }
+            PatchOperation::Add { path, contents } if !inputs.contains(path) => {
                 changes.push(PlannedChange::Add {
                     path: path.clone(),
                     contents: contents.clone(),
+                });
+            }
+            PatchOperation::Add { path, contents } | PatchOperation::Replace { path, contents } => {
+                changes.push(PlannedChange::Update {
+                    path: path.clone(),
+                    old_contents: existing(inputs, path, "Replacement")?.to_vec(),
+                    new_contents: contents.clone(),
                 });
             }
             PatchOperation::Update { path, hunks } => {
@@ -1320,13 +1331,12 @@ mod tests {
     }
 
     #[test]
-    fn preflight_rejects_existing_add_missing_targets_and_move_destination_conflicts() {
-        let (path, message) = conflict_error(
-            "*** Begin Patch\n*** Add File: a\n+x\n*** End Patch",
-            &[("a", "old\n")],
+    fn preflight_rejects_missing_targets_and_move_destination_conflicts() {
+        let (_, message) = preflight_error(
+            "*** Begin Patch\n*** Delete File: a\n*** Add File: a\n+x\n*** End Patch",
+            &[],
         );
-        assert_eq!(path, "a");
-        assert!(message.contains("already exists"), "{message}");
+        assert!(message.contains("does not exist"), "{message}");
 
         let (path, message) = preflight_error(
             "*** Begin Patch\n*** Delete File: missing\n*** End Patch",

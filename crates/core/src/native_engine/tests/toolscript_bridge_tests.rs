@@ -368,6 +368,24 @@ async fn browser_branch_and_denied_call_share_normal_dispatch() {
 }
 
 #[tokio::test]
+async fn namespaced_nested_read_uses_normal_permissions() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.txt"), "nested sentinel").unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let source = "return (await tools.call('functions.Read', {file_path:'a.txt'})).includes('nested sentinel')";
+    let result = run(&mut h, source, Value::Null, "read").await.unwrap();
+    assert_eq!(result.value, true);
+    h.manager.set_session_rules(
+        "toolscript-fixture",
+        [("Read".into(), crate::permissions::rules::PermissionAction::Deny)].into(),
+    );
+    let caught = format!("try {{ {source} }} catch(e) {{ return e.code }}");
+    let result = run(&mut h, &caught, Value::Null, "deny").await.unwrap();
+    assert_eq!(result.value, "permission_denied");
+}
+
+#[tokio::test]
 async fn plan_mode_denies_edit_without_a_file_effect() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();

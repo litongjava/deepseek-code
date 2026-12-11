@@ -7,9 +7,9 @@ pub mod assistant_name;
 pub mod command_output;
 mod deepseek_search;
 pub mod ui_language;
-mod web_fetch;
+pub mod web_fetch;
 pub use deepseek_search::DeepSeekSearchConfig;
-pub use web_fetch::WebFetchConfig;
+pub use web_fetch::{WebFetchConfig, WebFetchReaderConfig, WebFetchSettings};
 
 use anyhow::Result;
 use once_cell::sync::OnceCell;

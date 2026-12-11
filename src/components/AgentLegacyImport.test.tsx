@@ -2,9 +2,32 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import AgentLegacyImport from './AgentLegacyImport';
+import { useUIStore } from '../stores/useUIStore';
 
 const report = { definition: { id: 'reader', tools: ['Read'], legacy: { name: 'Old Reader', when_to_use: 'Review', model: 'sonnet', base_dir: 'old/project' } }, preview: true, skipped: false, imported: false, backup: null };
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  useUIStore.getState().setLanguage('zh');
+});
+it('shows the form and skipped preview in English without translating imported data', async () => {
+  useUIStore.getState().setLanguage('en');
+  vi.mocked(invoke).mockResolvedValue({ ...report, skipped: true, definition: { ...report.definition, tools: [] } });
+  render(<AgentLegacyImport onImported={vi.fn()} />);
+  fireEvent.click(screen.getByText('Import a legacy CLI agent file'));
+  expect(screen.getByText(/Unknown tools prevent import/)).toBeInTheDocument();
+  const path = screen.getByRole('textbox', { name: 'Legacy agent file path' });
+  const id = screen.getByRole('textbox', { name: 'Imported agent ID' });
+  expect(path).toHaveAttribute('placeholder', 'Absolute path to the legacy JSON file');
+  expect(id).toHaveAttribute('placeholder', 'Custom ID, e.g. legacy-review');
+  fireEvent.change(path, { target: { value: '/old.json' } });
+  fireEvent.change(id, { target: { value: 'reader' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Preview legacy agent' }));
+  const result = await screen.findByRole('status');
+  for (const text of ['Preview', 'reader', 'identical definition', 'Allowed tools: None', 'Legacy name: Old Reader', 'Purpose: Review', 'Legacy model: sonnet', 'Legacy directory: old/project']) {
+    expect(result).toHaveTextContent(text);
+  }
+  expect(screen.getByRole('button', { name: 'Confirm import' })).toBeDisabled();
+});
 it('previews mapping, invalidates confirmation after edits and refreshes after import', async () => {
   vi.mocked(invoke).mockResolvedValue(report);
   const refresh = vi.fn().mockResolvedValue(undefined);

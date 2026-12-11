@@ -112,34 +112,40 @@ fn never_reads_linked_file_or_scope() {
 }
 
 #[test]
-fn both_map_headings_preserve_unmatched_lines_and_ignore_other_sections() {
+fn map_items_need_no_specific_heading_and_only_items_get_stale_marks() {
     let ws = tempdir().unwrap();
     let p = ws.path();
-    for heading in ["Area map", "区域地图"] {
-        let body="- Router: src, entry:x→y → route.md\n- Notes: docs → (no card)\n- odd: untouched → invalid\n| old | table | card.md |\n## Other\n- Leave: missing → fake.md\n";
+    let route = "- Router: src, entry:x→y → route.md";
+    let notes = "- Notes: .agents → (no card) [stale: old → note]";
+    let prose = "Session::turn → prepare_turn\n- flow: a → b.rs\n- a → b.md\n- aside: a → route.md [stale] then more\n```md\n- Example: missing → fake.md\n```\n";
+    for heading in ["## Gebietskarte\n", ""] {
         write(
             p,
             &format!("{DIRECTORY}/OVERVIEW.md"),
-            overview(heading, "abcd", body),
+            format!(
+                "---\nname: overview\nwatch: manifest\n---\n{heading}{route}\n{prose}{notes}\n"
+            ),
         );
         let scan = scan(p);
         let o = scan.overview.unwrap();
         assert_eq!(o.areas.len(), 2);
         assert_eq!(o.areas[0].paths, ["src", "entry:x→y"]);
+        assert_eq!(o.areas[0].card.as_deref(), Some("route.md"));
+        assert_eq!(o.areas[1].name, "Notes");
         assert_eq!(o.areas[1].card, None);
         let text = render(Some(&o), &scan.cards);
-        assert!(text.contains("- odd: untouched → invalid\n| old | table | card.md |\n## Other\n- Leave: missing → fake.md\n"));
+        assert!(text.contains(&format!("{heading}{route} [stale: missing path src; missing path entry:x→y; missing card route.md]\n{prose}{notes}\n")));
     }
 }
 
 #[test]
-fn switch_defaults_on_and_persists_independently() {
+fn switch_defaults_off_and_persists_independently() {
     let ws = tempdir().unwrap();
     let ctx = || crate::services::session_messages::context(ws.path()).unwrap();
+    assert!(!enabled(&ctx()));
+    set_enabled(&ctx(), true).unwrap();
     assert!(enabled(&ctx()));
     set_enabled(&ctx(), false).unwrap();
     assert!(!enabled(&ctx()));
     assert!(crate::experience::enabled(&ctx()));
-    set_enabled(&ctx(), true).unwrap();
-    assert!(enabled(&ctx()));
 }

@@ -128,3 +128,4 @@ src-tauri/tests/conversation_images_bridge.rs	Connection::open	1	530fc5389ffed00
 crates/core/src/db/peripheral_schemas.rs	Connection::open	1	5a83b8af97489da936018e98dda7bbb38394d93706dee7bc436b7aa06cd56ab1	Schema unit test opens an in-memory database only
 crates/core/src/db/peripheral_schemas.rs	peripheral_settings	2	fe77bdf80bc7bc68e57032b9581e7d9a69cb86bd0f97848e4a01a90e6ec60131	Unified peripheral DDL and its legacy table-name list for the prefix rename
 crates/cli/tests/terminal_pty/background_panel.rs	Connection::open	1	4e6e9a49eae844f4e1a13d1a0d533b4e7e90bdf5934e70101fa10cebc30f58c2	The /tasks panel test reads and locks its own session task database
+crates/users/src/lib.rs	Connection::open	2	1d63cf271f780b4b629172269fc200c77340db2d2ca52c751ac59bb53489021c	The account store opens users.db; its credential-storage test inspects a temporary users.db, not conversation storage.

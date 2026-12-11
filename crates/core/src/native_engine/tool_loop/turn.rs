@@ -5,7 +5,7 @@ use super::*;
 pub(super) const MAX_OUTPUT_RECOVERIES: usize = 3;
 
 pub(super) fn output_limit_resume(limit: u32) -> String {
-    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. write a large file in parts: create it with Write, then append with Edit.")
+    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. create a large file in parts with smaller editing calls.")
 }
 
 pub(super) fn output_limit_notice(limit: u32, attempt: usize) -> EngineEvent {
@@ -438,7 +438,11 @@ impl ToolLoopExecutor {
                     context,
                     crate::tools::path_scope::with_permissions(
                         self.permission_manager.clone(),
-                        crate::tools::path_scope::scope(directories, self.execute_scoped(main_turn)),
+                        crate::tools::path_scope::scope(
+                            directories,
+                            crate::services::memory_files::prompt::REMOVED_WORKSPACE
+                                .scope(Default::default(), self.execute_scoped(main_turn)),
+                        ),
                     ),
                 ),
             ))
@@ -511,7 +515,7 @@ impl ToolLoopExecutor {
                 self.conv_id.as_deref(),
             ) {
                 let path = crate::services::plans::path(root, session)?;
-                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path with Write/Edit. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
+                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
             }
         }
 
@@ -573,13 +577,20 @@ impl ToolLoopExecutor {
     }
 
     pub(in crate::native_engine) fn apply_reasoning_prompt(&mut self) {
-        if matches!(self.reasoning_mode, ReasoningMode::Deep) {
-            if let Some(ref sp) = self.system_prompt {
-                self.system_prompt = Some(format!("{}\n\nYou are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.", sp));
+        use crate::permissions::PermissionMode::*;
+
+        self.deep_confirmation_rule = (self.reasoning_mode == ReasoningMode::Deep).then(|| {
+            let mode = self.permission_manager.as_ref().map(|m| m.get_mode()).unwrap_or_default();
+            let ask = match mode {
+                AskPermissions | AcceptEdits | PlanMode => self.permission_host_available,
+                Auto | BypassPermissions | DontAsk => false,
+            };
+            if ask {
+                "For any destructive operations, you MUST ask for user confirmation before proceeding."
             } else {
-                self.system_prompt = Some("You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.".to_string());
+                "There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
             }
-        }
+        });
     }
 
     pub(super) async fn execute_scoped(&mut self, main_turn: bool) -> Result<(String, Option<String>)> {
@@ -765,6 +776,6 @@ impl ToolLoopExecutor {
     }
 
     pub(super) fn get_workspace_cwd(&self) -> &str {
-        &self.workspace_cwd
+        self.fallback_cwd.as_deref().unwrap_or(&self.workspace_cwd)
     }
 }

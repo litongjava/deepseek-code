@@ -55,7 +55,9 @@ mod shell_cwd;
 mod streaming;
 mod todo_reminder;
 mod turn;
+mod web_fetch_batch;
 mod web_page;
+mod web_search_batch;
 
 use builtins::*;
 use calls::*;
@@ -189,6 +191,12 @@ struct InFlightWindow {
 }
 
 type MessageAdditions = (Vec<String>, Vec<String>);
+
+/// Strip the wire namespace once, before loading, hooks or permission checks.
+fn unqualified_tool_name(name: &str) -> &str {
+    name.strip_prefix("functions.").unwrap_or(name)
+}
+
 type WireRowEncoder<M> = fn(&ToolLoopExecutor, &[Value], &[MessageAdditions]) -> Result<Vec<M>>;
 
 struct RenderedHistory<M> {
@@ -241,6 +249,9 @@ pub struct ToolLoopExecutor {
     /// from leaking into sibling calls emitted in the same assistant turn.
     shell_cwd_batch: Arc<std::sync::Mutex<Option<TurnShellCwdBatch>>>,
     system_prompt: Option<String>,
+    pub(super) file_editing_slot: Option<crate::prompt::file_editing::Slot>,
+    /// Snapshotted per turn, not per request: a resumed executor can use a new mode.
+    deep_confirmation_rule: Option<&'static str>,
     max_tokens: u32,
     max_tool_iterations: Option<usize>,
     response_schema: Option<Value>,
@@ -248,6 +259,8 @@ pub struct ToolLoopExecutor {
     anthropic_client: AnthropicClient,
     openai_client: OpenAIClient,
     workspace_cwd: String,
+    /// Tool default only; never a project, configuration or permission root.
+    fallback_cwd: Option<String>,
     mcp_registry: Option<Arc<McpToolRegistry>>,
     mcp_outputs: HashMap<String, McpOutput>,
     /// Files read or written in this conversation and the state seen then.
@@ -420,6 +433,8 @@ struct PreparedCall {
     /// Present when hooks ran, for the PostToolUse step.
     pre_contexts: Option<Vec<String>>,
     step: CallStep,
+    /// Some tools run during dispatch; a rejected call has no body time.
+    inline_duration: Duration,
 }
 
 #[path = "model_tool_output.rs"]

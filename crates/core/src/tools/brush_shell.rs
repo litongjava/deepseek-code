@@ -79,7 +79,7 @@ pub fn run_internal_role_from_args() -> Option<i32> {
             Some(run_dc_tool_from_env(tool, &forwarded))
         }
         "brush" if !bare_or_help => Some(run_brush_subcommand(rest)),
-        "applet" if !bare_or_help => Some(run_bundled_coreutil(rest)),
+        APPLET_SUBCOMMAND if !bare_or_help => Some(dispatch_applet(rest, true)),
         _ => None,
     }
 }
@@ -108,6 +108,10 @@ fn bundled_utility_names() -> Vec<String> {
 /// Dispatch a bundled coreutil invocation (`args[0]` is the utility name,
 /// e.g. `"ls"` or `"find"`). Returns the process exit code.
 pub fn run_bundled_coreutil(args: &[OsString]) -> i32 {
+    dispatch_applet(args, false)
+}
+
+fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
     let Some(name) = args.first().and_then(|s| s.to_str()) else {
         eprintln!("dcl applet: missing utility name");
         return 2;
@@ -134,7 +138,39 @@ pub fn run_bundled_coreutil(args: &[OsString]) -> i32 {
         eprintln!("dcl applet: unknown bundled utility '{name}'");
         return 127;
     };
-    entry(args.to_vec())
+    // Both uucore::util_name() and some utilities' own diagnostics read the
+    // process argv[0], not the argument iterator supplied to the registry.
+    if std::env::args_os().next().as_ref() == args.first() {
+        return entry(args.to_vec());
+    }
+
+    // The public applet CLI and Brush launchers without arg0 support arrive
+    // with the host's name. Exec::arg0 sets it on Windows as well as Unix.
+    let run = || -> std::io::Result<i32> {
+        let cmd = subprocess::Exec::cmd(std::env::current_exe()?)
+            .arg0(name)
+            .arg(APPLET_SUBCOMMAND)
+            .args(args.iter().cloned());
+        #[cfg(unix)]
+        if at_startup {
+            // Keep the standalone applet PID and signal semantics. Never
+            // replace a host that has already started its runtime.
+            use subprocess::ExecExt;
+            return cmd.exec_replace().map(|never| match never {});
+        }
+        #[cfg(not(unix))]
+        let _ = at_startup;
+        let status = cmd.join()?;
+        Ok(match (status.code(), status.signal()) {
+            (Some(code), _) => code as i32,
+            (_, Some(signal)) => 128 + signal,
+            _ => 1,
+        })
+    };
+    run().unwrap_or_else(|err| {
+        eprintln!("{name}: {err}");
+        1
+    })
 }
 
 fn run_exec_role(args: &[OsString]) -> i32 {
@@ -451,17 +487,10 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
         launch_args.push(context.command_name.clone());
         launch_args.extend(self.args);
 
-        // Show the dispatcher in process listings (`dcl applet tee ...`) instead
-        // of pretending the executable is the utility. uutils still receives the
-        // utility name as its own argv[0] through `launch_args`.
-        let argv0 = exe
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| exe.to_string_lossy().into_owned());
         let request = compose_launch_request(
             &context,
             &exe,
-            &argv0,
+            &context.command_name,
             &launch_args,
             ProgramEnvironment::Command,
         );
@@ -474,15 +503,14 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
     }
 }
 
-/// Read-only in-process builtins (`dc-glob`, `dc-grep`, `dc-read`) that invoke
-/// the engine's native `Glob`/`Grep`/`Read` implementations directly inside
+/// Read-only in-process builtins (`dc-glob`, `dc-read`) that invoke
+/// the engine's native `Glob`/`Read` implementations directly inside
 /// `brush` so models can chain them with shell pipes and `&&`.
 struct DcToolBuiltin {
     args: Vec<String>,
 }
 
 const DC_GLOB_USAGE: &str = "Usage: dc-glob <pattern> [pattern...] [--path <dir>]";
-const DC_GREP_USAGE: &str = "Usage: dc-grep <pattern> [path...] [--glob <glob>] [--type <type>] [--mode content|files_with_matches|count] [-l] [-c] [-i] [-n|--no-line-number] [-o] [-C <n>] [-A <n>] [-B <n>] [--limit <n>] [--offset <n>] [--multiline] [-E] [-F] [-w] [-e <pattern>] [--include <glob>] [--exclude <glob>] [--exclude-dir <dir>]";
 const DC_READ_USAGE: &str =
     "Usage: dc-read <file_path> [--offset <n>] [--limit <n>] [--pages <range>] [--allow-large] [--raw]";
 
@@ -490,18 +518,57 @@ const DC_READ_USAGE: &str =
 /// `dcl tool` shims so external shells share the same read boundary.
 pub const TOOL_ALLOWED_ROOTS_ENV: &str = "DEEPSEEK_CODE_TOOL_ALLOWED_ROOTS";
 
-/// Execute `dc-glob`, `dc-grep`, or `dc-read` directly (also used by the public
-/// `dcl tool <glob|grep|read>` CLI subcommand and non-`brush` PATH shims).
-pub fn run_dc_tool_cli(tool: &str, args: &[String], cwd: &str) -> Result<(String, String, i32)> {
-    match tool {
-        "glob" | "dc-glob" => run_dc_glob(args, cwd),
-        "grep" | "dc-grep" => run_dc_grep(args, cwd),
-        "read" | "dc-read" => run_dc_read(args, cwd),
-        _ => Err(anyhow!("unknown built-in tool: {tool} (expected glob, grep, or read)")),
+/// Whether the process's stdin is a pipe or regular file (as opposed to a TTY
+/// or null device such as `NUL` / `/dev/null`).
+fn process_stdin_is_piped() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
+        let raw = std::io::stdin().as_handle().as_raw_handle();
+        let file_type = unsafe { GetFileType(HANDLE(raw)) };
+        file_type == FILE_TYPE_PIPE || file_type == FILE_TYPE_DISK
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::fstat(std::io::stdin())
+            .map(|st| {
+                let ft = rustix::fs::FileType::from_raw_mode(st.st_mode);
+                matches!(ft, rustix::fs::FileType::Fifo | rustix::fs::FileType::RegularFile)
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
     }
 }
 
-/// Entrypoint for `dcl tool <glob|grep|read> [args...]`, writing stdout/stderr
+/// Execute `dc-glob`, `dc-read`, or `rg` directly (also used by the public
+/// `dcl tool <glob|read|rg>` CLI subcommand and non-`brush` PATH shims).
+pub fn run_dc_tool_cli(tool: &str, args: &[String], cwd: &str) -> Result<(String, String, i32)> {
+    match tool {
+        "glob" | "dc-glob" => run_dc_glob(args, cwd),
+        "read" | "dc-read" => run_dc_read(args, cwd),
+        "rg" => Ok(super::brush_rg::run(
+            args,
+            cwd,
+            process_stdin_is_piped(),
+            || {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .take(CAPTURE_LIMIT as u64)
+                    .read_to_end(&mut buf)
+                    .map(|_| buf)
+                    .map_err(|e| anyhow!("failed to read stdin: {e}"))
+            },
+        )),
+        _ => Err(anyhow!("unknown built-in tool: {tool} (expected glob, read, or rg)")),
+    }
+}
+
+/// Entrypoint for `dcl tool <glob|read|rg> [args...]`, writing stdout/stderr
 /// and returning a POSIX exit code.
 pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
     let cwd = match std::env::current_dir() {
@@ -538,7 +605,7 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
     }
 }
 
-/// Create or refresh lightweight `dc-glob`, `dc-grep`, and `dc-read` PATH shims
+/// Create or refresh lightweight `dc-glob`, `dc-read`, and `rg` PATH shims
 /// under `<data_dir>/state/tool-shims/` forwarding to `<dcl> tool <name>` for
 /// non-`brush` shells (bash, zsh, Git Bash, PowerShell, cmd).
 pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
@@ -553,14 +620,21 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
         .ok()
         .is_some_and(|saved| saved.trim() == exe_str)
         && dir.join("dc-read").exists()
-        && (!cfg!(windows) || dir.join("dc-read.cmd").exists());
+        && dir.join("rg").exists()
+        && !dir.join("dc-grep").exists()
+        && (!cfg!(windows)
+            || (dir.join("dc-read.cmd").exists()
+                && dir.join("rg.cmd").exists()
+                && !dir.join("dc-grep.cmd").exists()));
     if up_to_date {
         return Some(dir);
     }
     std::fs::create_dir_all(&dir).ok()?;
+    let _ = std::fs::remove_file(dir.join("dc-grep"));
+    let _ = std::fs::remove_file(dir.join("dc-grep.cmd"));
     let sh_exe = exe_str.replace('\\', "/").replace('\'', "'\"'\"'");
-    for sub in ["glob", "grep", "read"] {
-        let sh_path = dir.join(format!("dc-{sub}"));
+    for (shim, sub) in [("dc-glob", "glob"), ("dc-read", "read"), ("rg", "rg")] {
+        let sh_path = dir.join(shim);
         let sh_body = format!("#!/bin/sh\nexec '{sh_exe}' tool {sub} \"$@\"\n");
         std::fs::write(&sh_path, sh_body).ok()?;
         #[cfg(unix)]
@@ -570,7 +644,7 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
         }
         #[cfg(windows)]
         {
-            let cmd_path = dir.join(format!("dc-{sub}.cmd"));
+            let cmd_path = dir.join(format!("{shim}.cmd"));
             let cmd_body = format!("@echo off\r\n\"{exe_str}\" tool {sub} %*\r\n");
             std::fs::write(&cmd_path, cmd_body).ok()?;
         }
@@ -579,7 +653,7 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-const DC_TOOL_BUILTINS: [&str; 3] = ["dc-glob", "dc-grep", "dc-read"];
+const DC_TOOL_BUILTINS: [&str; 2] = ["dc-glob", "dc-read"];
 
 impl ParseArgs for DcToolBuiltin {
     fn content(
@@ -589,7 +663,6 @@ impl ParseArgs for DcToolBuiltin {
     ) -> std::result::Result<String, brush_core::Error> {
         let usage = match name {
             "dc-glob" => DC_GLOB_USAGE,
-            "dc-grep" => DC_GREP_USAGE,
             "dc-read" => DC_READ_USAGE,
             _ => "built-in read-only tool",
         };
@@ -673,242 +746,6 @@ fn run_dc_glob(args: &[String], cwd: &str) -> Result<(String, String, i32)> {
     Ok((stdout, stderr, 0))
 }
 
-/// Splits grep-style clusters such as `-rn` and `-C3` into single options.
-fn split_grep_flags(args: &[String]) -> Vec<String> {
-    let mut split = Vec::with_capacity(args.len());
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if arg == "--" {
-            split.push(arg.clone());
-            split.extend(rest.cloned());
-            break;
-        }
-        let flags = arg.strip_prefix('-').unwrap_or_default();
-        let digits = flags.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let letters = &flags[..flags.len() - digits.len()];
-        let takes_number = letters.ends_with(['A', 'B', 'C']);
-        let known = letters.chars().all(|c| "rRnilcoEFHIPswUeABCgt".contains(c));
-        if letters.is_empty()
-            || !known
-            || flags.len() < 2
-            || !digits.chars().all(|c| c.is_ascii_digit())
-            || (!digits.is_empty() && !takes_number)
-        {
-            split.push(arg.clone());
-            continue;
-        }
-        split.extend(letters.chars().map(|flag| format!("-{flag}")));
-        if !digits.is_empty() {
-            split.push(digits.to_owned());
-        }
-    }
-    split
-}
-
-/// The pattern with grep's basic `\|` read as alternation, or `None` when it
-/// has none or an alternative would be empty and match every line.
-fn basic_alternation(pattern: &str) -> Option<String> {
-    let parts: Vec<&str> = pattern.split("\\|").collect();
-    (parts.len() > 1 && parts.iter().all(|part| !part.is_empty() && !part.ends_with('\\')))
-        .then(|| parts.join("|"))
-}
-
-fn run_dc_grep(args: &[String], cwd: &str) -> Result<(String, String, i32)> {
-    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        return Ok((format!("{DC_GREP_USAGE}\n"), String::new(), 0));
-    }
-    let args = &split_grep_flags(args)[..];
-    let mut positional = Vec::new();
-    let mut globs: Vec<String> = Vec::new();
-    let mut patterns: Vec<String> = Vec::new();
-    let (mut extended, mut fixed, mut word) = (false, false, false);
-    let mut input = serde_json::Map::new();
-    input.insert("output_mode".into(), serde_json::json!("content"));
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            positional.extend(args[i + 1..].iter().cloned());
-            break;
-        } else if arg == "--glob" || arg == "-g" || arg.starts_with("--glob=") {
-            globs.push(take_opt_value(args, &mut i, "--glob")?);
-        } else if arg == "--include" || arg.starts_with("--include=") {
-            globs.push(take_opt_value(args, &mut i, "--include")?);
-        } else if arg == "--exclude" || arg.starts_with("--exclude=") {
-            globs.push(format!("!{}", take_opt_value(args, &mut i, "--exclude")?));
-        } else if arg == "--exclude-dir" || arg.starts_with("--exclude-dir=") {
-            let dir = take_opt_value(args, &mut i, "--exclude-dir")?;
-            globs.push(format!("!{}/", dir.trim_end_matches('/')));
-        } else if arg == "-e" || arg == "--regexp" || arg.starts_with("--regexp=") {
-            patterns.push(take_opt_value(args, &mut i, "-e")?);
-        } else if matches!(arg, "-E" | "-P" | "--extended-regexp" | "--perl-regexp") {
-            extended = true;
-        } else if matches!(arg, "-F" | "--fixed-strings") {
-            fixed = true;
-        } else if matches!(arg, "-w" | "--word-regexp") {
-            word = true;
-        } else if matches!(
-            arg,
-            "-r" | "-R" | "--recursive" | "-H" | "--with-filename" | "-I" | "-s" | "--no-messages"
-        ) || arg.starts_with("--color")
-        {
-            // Already how dc-grep works: it walks directories, names files and
-            // skips binary and unreadable ones.
-        } else if arg == "--type" || arg == "-t" || arg.starts_with("--type=") {
-            input.insert(
-                "type".into(),
-                serde_json::json!(take_opt_value(args, &mut i, "--type")?),
-            );
-        } else if arg == "--mode" || arg.starts_with("--mode=") {
-            input.insert(
-                "output_mode".into(),
-                serde_json::json!(take_opt_value(args, &mut i, "--mode")?),
-            );
-        } else if arg == "-l" || arg == "--files-with-matches" {
-            input.insert("output_mode".into(), serde_json::json!("files_with_matches"));
-        } else if arg == "-c" || arg == "--count" {
-            input.insert("output_mode".into(), serde_json::json!("count"));
-        } else if arg == "-i" || arg == "--ignore-case" {
-            input.insert("-i".into(), serde_json::json!(true));
-        } else if arg == "-n" || arg == "--line-number" {
-            input.insert("-n".into(), serde_json::json!(true));
-        } else if arg == "--no-line-number" {
-            input.insert("-n".into(), serde_json::json!(false));
-        } else if arg == "-o" || arg == "--only-matching" {
-            input.insert("-o".into(), serde_json::json!(true));
-        } else if arg == "--multiline" || arg == "-U" {
-            input.insert("multiline".into(), serde_json::json!(true));
-        } else if arg == "-C" || arg == "--context" || arg.starts_with("--context=") {
-            input.insert(
-                "-C".into(),
-                serde_json::json!(parse_usize_opt(args, &mut i, "-C")?),
-            );
-        } else if arg == "-A" || arg == "--after-context" || arg.starts_with("--after-context=") {
-            input.insert(
-                "-A".into(),
-                serde_json::json!(parse_usize_opt(args, &mut i, "-A")?),
-            );
-        } else if arg == "-B" || arg == "--before-context" || arg.starts_with("--before-context=") {
-            input.insert(
-                "-B".into(),
-                serde_json::json!(parse_usize_opt(args, &mut i, "-B")?),
-            );
-        } else if arg == "--limit" || arg == "--head-limit" || arg.starts_with("--limit=") {
-            input.insert(
-                "head_limit".into(),
-                serde_json::json!(parse_usize_opt(args, &mut i, "--limit")?),
-            );
-        } else if arg == "--offset" || arg.starts_with("--offset=") {
-            input.insert(
-                "offset".into(),
-                serde_json::json!(parse_usize_opt(args, &mut i, "--offset")?),
-            );
-        } else if arg.starts_with('-') {
-            return Err(anyhow!("unknown option: {arg}\n{DC_GREP_USAGE}"));
-        } else {
-            positional.push(arg.to_owned());
-        }
-        i += 1;
-    }
-    if patterns.is_empty() {
-        if positional.is_empty() {
-            return Err(anyhow!("pattern required\n{DC_GREP_USAGE}"));
-        }
-        patterns.push(positional.remove(0));
-    }
-    if !globs.is_empty() {
-        input.insert("glob".into(), serde_json::json!(globs.join(" ")));
-    }
-    let build = |patterns: Vec<String>| {
-        let joined = patterns.join("|");
-        if word {
-            format!(r"\b(?:{joined})\b")
-        } else {
-            joined
-        }
-    };
-    let written = if fixed {
-        patterns.iter().map(|pattern| regex::escape(pattern)).collect()
-    } else {
-        patterns.clone()
-    };
-    input.insert("pattern".into(), serde_json::json!(build(written)));
-    let found = dc_grep_paths(&input, &positional, cwd)?;
-    if found.2 != 0 && !extended && !fixed {
-        // `a\|b` is a literal bar in this regex syntax but an alternation in
-        // plain grep. Without a literal match, the second reading is meant.
-        let basic: Vec<_> = patterns.iter().map(|pattern| basic_alternation(pattern)).collect();
-        if basic.iter().any(Option::is_some) {
-            let basic = basic.into_iter().zip(patterns).map(|(new, old)| new.unwrap_or(old));
-            input.insert("pattern".into(), serde_json::json!(build(basic.collect())));
-            return dc_grep_paths(&input, &positional, cwd);
-        }
-    }
-    Ok(found)
-}
-
-fn dc_grep_paths(
-    input: &serde_json::Map<String, serde_json::Value>,
-    paths: &[String],
-    cwd: &str,
-) -> Result<(String, String, i32)> {
-    let paths: Vec<Option<&str>> = if paths.is_empty() {
-        vec![None]
-    } else {
-        paths.iter().map(|path| Some(path.as_str())).collect()
-    };
-
-    let mut remaining_limit = if paths.len() > 1 && !input.contains_key("offset") {
-        input.get("head_limit").and_then(serde_json::Value::as_u64)
-    } else {
-        None
-    };
-    let mut total_count = 0u64;
-    let mut combined_stdout = String::new();
-
-    for path in paths {
-        if remaining_limit == Some(0) {
-            break;
-        }
-        let mut per_path = input.clone();
-        if let Some(p) = path {
-            per_path.insert("path".into(), serde_json::json!(p));
-        }
-        if let Some(limit) = remaining_limit {
-            per_path.insert("head_limit".into(), serde_json::json!(limit));
-        }
-        let result = super::search::grep(serde_json::Value::Object(per_path), cwd)?;
-        let count = result
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        total_count = total_count.saturating_add(count);
-        if count > 0 {
-            let content = result
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if !content.is_empty() {
-                if !combined_stdout.is_empty() && !combined_stdout.ends_with('\n') {
-                    combined_stdout.push('\n');
-                }
-                combined_stdout.push_str(content);
-                if !combined_stdout.ends_with('\n') {
-                    combined_stdout.push('\n');
-                }
-            }
-            if let Some(limit) = remaining_limit.as_mut() {
-                *limit = limit.saturating_sub(count);
-            }
-        }
-    }
-
-    if total_count == 0 {
-        return Ok((String::new(), String::new(), 1));
-    }
-    Ok((combined_stdout, String::new(), 0))
-}
-
 fn run_dc_read(args: &[String], cwd: &str) -> Result<(String, String, i32)> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         return Ok((format!("{DC_READ_USAGE}\n"), String::new(), 0));
@@ -990,7 +827,6 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcToolBuiltin {
         let cwd = context.shell.working_dir().to_string_lossy().into_owned();
         let outcome = match name.as_str() {
             "dc-glob" => run_dc_glob(&self.args, &cwd),
-            "dc-grep" => run_dc_grep(&self.args, &cwd),
             "dc-read" => run_dc_read(&self.args, &cwd),
             _ => Err(anyhow!("unknown built-in tool: {name}")),
         };
@@ -1009,6 +845,60 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcToolBuiltin {
                 Ok(ExecutionResult::new(1))
             }
         }
+    }
+}
+
+/// In-process ripgrep (`rg`) builtin for `brush`, backed by `grep-regex`,
+/// `grep-searcher`, `grep-printer`, and `ignore`.
+struct RgBuiltin {
+    args: Vec<String>,
+}
+
+impl ParseArgs for RgBuiltin {
+    fn content(
+        _name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> std::result::Result<String, brush_core::Error> {
+        Ok(super::brush_rg::USAGE.to_owned())
+    }
+
+    fn parse(invocation: Invocation<'_>) -> std::result::Result<Self, UsageError> {
+        Ok(Self {
+            args: invocation.args().iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
+impl<SE: brush_core::ShellExtensions> Builtin<SE> for RgBuiltin {
+    type Error = brush_core::Error;
+
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> std::result::Result<ExecutionResult, Self::Error> {
+        let cwd = context.shell.working_dir().to_string_lossy().into_owned();
+        let stdin_is_piped = match context.try_fd(OpenFiles::STDIN_FD) {
+            Some(OpenFile::PipeReader(_)) => true,
+            Some(OpenFile::File(f)) => f.metadata().map(|m| m.is_file()).unwrap_or(false),
+            _ => false,
+        };
+        let (stdout, stderr, code) = super::brush_rg::run(&self.args, &cwd, stdin_is_piped, || {
+            let mut buf = Vec::new();
+            context
+                .stdin()
+                .take(CAPTURE_LIMIT as u64)
+                .read_to_end(&mut buf)
+                .map(|_| buf)
+                .map_err(|e| anyhow!("failed to read stdin: {e}"))
+        });
+        if !stdout.is_empty() {
+            let _ = context.stdout().write_all(stdout.as_bytes());
+        }
+        if !stderr.is_empty() {
+            let _ = context.stderr().write_all(stderr.as_bytes());
+        }
+        Ok(ExecutionResult::new(code.clamp(0, 255) as u8))
     }
 }
 
@@ -1092,6 +982,59 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for McpToolBuiltin {
     }
 }
 
+/// In-process `brush` builtin for the session todo list (`dc-todo-read`,
+/// `dc-todo-write`), backed by the same store as `TodoRead`/`TodoWrite`.
+struct DcTodoBuiltin {
+    args: Vec<String>,
+}
+
+impl ParseArgs for DcTodoBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> std::result::Result<String, brush_core::Error> {
+        Ok(match name {
+            super::brush_todo::READ_COMMAND => super::brush_todo::READ_USAGE,
+            _ => super::brush_todo::WRITE_USAGE,
+        }
+        .to_owned())
+    }
+
+    fn parse(invocation: Invocation<'_>) -> std::result::Result<Self, UsageError> {
+        Ok(Self {
+            args: invocation.args().iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
+impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcTodoBuiltin {
+    type Error = brush_core::Error;
+
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> std::result::Result<ExecutionResult, Self::Error> {
+        let name = context.command_name.clone();
+        let (stdout, stderr, code) = super::brush_todo::run(&name, &self.args, || {
+            let mut buf = Vec::new();
+            context
+                .stdin()
+                .take(CAPTURE_LIMIT as u64)
+                .read_to_end(&mut buf)
+                .map(|_| String::from_utf8_lossy(&buf).into_owned())
+                .map_err(|e| anyhow!("failed to read stdin: {e}"))
+        });
+        if !stdout.is_empty() {
+            let _ = context.stdout().write_all(stdout.as_bytes());
+        }
+        if !stderr.is_empty() {
+            let _ = context.stderr().write_all(stderr.as_bytes());
+        }
+        Ok(ExecutionResult::new(code.clamp(0, 255) as u8))
+    }
+}
+
 fn mcp_command_names_for_shell(
     existing: &std::collections::HashMap<String, Registration<BrushExtensions>>,
     bundled: &[String],
@@ -1105,6 +1048,8 @@ fn mcp_command_names_for_shell(
             !existing.contains_key(name)
                 && !bundled.iter().any(|b| b == name)
                 && !DC_TOOL_BUILTINS.contains(&name.as_str())
+                && name != super::brush_rg::COMMAND
+                && !super::brush_todo::COMMANDS.contains(&name.as_str())
         })
         .collect()
 }
@@ -1273,6 +1218,13 @@ async fn build_brush_shell(
     for name in DC_TOOL_BUILTINS {
         builder = builder.builtin(name, Registration::of::<DcToolBuiltin>());
     }
+    builder = builder.builtin(super::brush_rg::COMMAND, Registration::of::<RgBuiltin>());
+    // Only a shell running for a session has a todo list to read or replace.
+    if super::brush_todo::current().is_some() {
+        for name in super::brush_todo::COMMANDS {
+            builder = builder.builtin(name, Registration::of::<DcTodoBuiltin>());
+        }
+    }
     for name in mcp_command_names_for_shell(&existing, &bundled) {
         builder = builder.builtin(name, Registration::of::<McpToolBuiltin>());
     }
@@ -1290,6 +1242,8 @@ async fn build_brush_shell(
     for key in [
         super::brush_mcp::BRUSH_MCP_ADDR_ENV,
         super::brush_mcp::BRUSH_MCP_TOKEN_ENV,
+        super::brush_todo::ROOT_ENV,
+        super::brush_todo::SESSION_ENV,
         "DEEPSEEK_CODE_WORKER_TOKEN",
         "DEEPSEEK_CODE_WORKER_URL",
         "DEEPSEEK_CODE_BRIDGE_TOKEN",
@@ -1312,6 +1266,7 @@ pub(crate) fn spawn_background_thread(
     let job = BrushJob::new();
     let job_for_thread = job.clone();
     let mcp_ctx = super::brush_mcp::current();
+    let todo_ctx = super::brush_todo::task_context();
     let permissions = super::path_scope::permission_manager();
     let allowed_roots = super::path_scope::allowed_roots();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1330,15 +1285,18 @@ pub(crate) fn spawn_background_thread(
                         permissions,
                         super::brush_mcp::scope(
                             mcp_ctx,
-                            execute_inner(
-                                &command,
-                                &cwd,
-                                timeout,
-                                env_script.as_deref(),
-                                Some(logs),
-                                stdin_file,
-                                job_for_thread,
-                                writers,
+                            super::brush_todo::scope(
+                                todo_ctx,
+                                execute_inner(
+                                    &command,
+                                    &cwd,
+                                    timeout,
+                                    env_script.as_deref(),
+                                    Some(logs),
+                                    stdin_file,
+                                    job_for_thread,
+                                    writers,
+                                ),
                             ),
                         ),
                     ),
@@ -1380,6 +1338,7 @@ pub(crate) fn spawn_monitor_thread(
     let job = BrushJob::new();
     let job_for_thread = job.clone();
     let mcp_ctx = super::brush_mcp::current();
+    let todo_ctx = super::brush_todo::task_context();
     let permissions = super::path_scope::permission_manager();
     let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -1401,7 +1360,7 @@ pub(crate) fn spawn_monitor_thread(
             {
                 Ok(rt) => rt.block_on(super::path_scope::with_permissions(
                     permissions,
-                    super::brush_mcp::scope(mcp_ctx, async move {
+                    super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, async move {
                     let launcher = JobProcessLauncher::Embedded(job_for_thread);
                     let mut shell = match build_brush_shell(cwd, launcher, true).await {
                         Ok(s) => s,
@@ -1431,7 +1390,7 @@ pub(crate) fn spawn_monitor_thread(
                             1
                         }
                     }
-                }),
+                })),
                 )),
                 Err(err) => {
                     let mut w = stderr_writer;
@@ -1665,7 +1624,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brush_dc_builtins_chain_glob_grep_and_read_with_live_cwd() {
+    async fn brush_dc_builtins_chain_glob_rg_and_read_with_live_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("pkg");
         std::fs::create_dir(&sub).unwrap();
@@ -1676,7 +1635,7 @@ mod tests {
 cd pkg
 dc-glob "*.rs"
 echo "---"
-dc-grep -i "MARKER" --glob "*.rs"
+rg -i "MARKER" --glob "*.rs"
 echo "---"
 dc-read alpha.rs --offset 2 --limit 1
 "#;
@@ -1688,9 +1647,9 @@ dc-read alpha.rs --offset 2 --limit 1
         assert!(out.stdout.contains("let marker = 42;"), "stdout={}", out.stdout);
         assert!(out.stdout.contains("2\tlet marker = 42;"), "stdout={}", out.stdout);
 
-        // No match exits 1 (standard grep convention for `&&` / `||` chaining).
+        // No match exits 1 (standard ripgrep convention for `&&` / `||` chaining).
         let miss = execute(
-            "dc-grep 'NEVER_MATCHES_12345' pkg",
+            "rg 'NEVER_MATCHES_12345' pkg",
             dir.path(),
             Duration::from_secs(10),
             None,
@@ -1699,15 +1658,16 @@ dc-read alpha.rs --offset 2 --limit 1
         .unwrap();
         assert_eq!(miss.exit_code, 1, "stdout={} stderr={}", miss.stdout, miss.stderr);
 
-        // Options and patterns written for plain grep.
+        // Standard rg options and stdin piping.
         std::fs::write(sub.join("gamma.ts"), "notice\na||b\n").unwrap();
         for (command, expected) in [
-            (r#"dc-grep -rn "marker\|notice" pkg --glob "*.rs" --glob "*.ts""#, &["marker", "notice"][..]),
-            (r#"dc-grep -r "hello" . --include="*.txt" -l"#, &["beta.txt"]),
-            (r#"dc-grep -rE -C1 "mark(er|et)" pkg"#, &["fn alpha", "marker"]),
-            (r#"dc-grep -F "a||b" pkg"#, &["a||b"]),
-            (r#"dc-grep "a\|\|b" pkg"#, &["a||b"]),
-            (r#"dc-grep -e hello -e notice pkg"#, &["hello", "notice"]),
+            (r#"rg -n "marker|notice" pkg --glob "*.rs" --glob "*.ts""#, &["marker", "notice"][..]),
+            (r#"rg "hello" . -g "*.txt" -l"#, &["beta.txt"]),
+            (r#"rg -C1 "mark(er|et)" pkg"#, &["fn alpha", "marker"]),
+            (r#"rg -F "a||b" pkg"#, &["a||b"]),
+            (r#"rg -e hello -e notice pkg"#, &["hello", "notice"]),
+            (r#"rg -v "alpha" pkg/alpha.rs"#, &["let marker = 42;"]),
+            (r#"printf "line1\nfind-me\n" | rg "find-me""#, &["2:find-me"]),
         ] {
             let out = execute(command, dir.path(), Duration::from_secs(10), None).await.unwrap();
             assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
@@ -1716,21 +1676,18 @@ dc-read alpha.rs --offset 2 --limit 1
             }
         }
         for command in [
-            r#"dc-grep -rw "mark" pkg"#,
-            r#"dc-grep -r "hello" . --exclude-dir=pkg"#,
-            r#"dc-grep "x\|\|y" pkg"#,
+            r#"rg -w "mark" pkg"#,
+            r#"rg "hello" . -g "!pkg/**""#,
         ] {
             let out = execute(command, dir.path(), Duration::from_secs(10), None).await.unwrap();
             assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "{command}: {}", out.stderr);
         }
-        let unknown = execute("dc-grep -v x pkg", dir.path(), Duration::from_secs(10), None).await.unwrap();
-        assert!(unknown.stderr.contains("unknown option: -v"), "{}", unknown.stderr);
 
         // Multiple positional paths (file + directory) are supported.
         let other = dir.path().join("vite.config.ts");
         std::fs::write(&other, "export default { marker: 'from-vite' };\n").unwrap();
         let multi = execute(
-            "dc-grep -i 'marker' vite.config.ts pkg",
+            "rg -i 'marker' vite.config.ts pkg",
             dir.path(),
             Duration::from_secs(10),
             None,
@@ -1742,7 +1699,7 @@ dc-read alpha.rs --offset 2 --limit 1
         assert!(multi.stdout.contains("let marker = 42;"), "stdout={}", multi.stdout);
 
         let multi_miss = execute(
-            "dc-grep 'NEVER_MATCHES_12345' vite.config.ts pkg",
+            "rg 'NEVER_MATCHES_12345' vite.config.ts pkg",
             dir.path(),
             Duration::from_secs(10),
             None,
@@ -1754,6 +1711,12 @@ dc-read alpha.rs --offset 2 --limit 1
             "stdout={} stderr={}",
             multi_miss.stdout, multi_miss.stderr
         );
+
+        // `dc-grep` is no longer a registered builtin.
+        let removed = execute("type -t dc-grep", dir.path(), Duration::from_secs(10), None)
+            .await
+            .unwrap();
+        assert_ne!(removed.stdout.trim(), "builtin");
     }
 
     #[tokio::test]
@@ -2035,5 +1998,66 @@ mobile-mcp__mobile_take_screenshot
         assert!(is_persistent_daemon_client(Path::new("adb")));
         assert!(is_persistent_daemon_client(Path::new(r"D:\Android\sdk\platform-tools\adb.exe")));
         assert!(!is_persistent_daemon_client(Path::new("python.exe")));
+    }
+
+    #[tokio::test]
+    async fn brush_todo_builtins_write_read_pipe_and_respect_session_scope() {
+        use crate::tools::brush_todo::{self, BrushTodoContext};
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let ctx = BrushTodoContext {
+            root: root.path().to_path_buf(),
+            session: session.clone(),
+        };
+
+        // 1. Chained write + read inside brush shares the same store as TodoRead/TodoWrite.
+        let chained = brush_todo::scope(
+            Some(ctx.clone()),
+            execute(
+                "dc-todo-write --completed 'Step 1' --in-progress 'Step 2' --pending 'Step 3' && dc-todo-read",
+                dir.path(),
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chained.exit_code, 0, "stderr={}", chained.stderr);
+        assert!(chained.stdout.contains("[x] Step 1\n[>] Step 2\n[ ] Step 3\n"));
+        let saved = crate::tools::tasks::read_session_todos(root.path(), &session);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[1].content, "Step 2");
+        assert_eq!(saved[1].status, "in_progress");
+
+        // 2. Piped --stdin JSON works and --json output is valid JSON.
+        let piped = brush_todo::scope(
+            Some(ctx.clone()),
+            execute(
+                r#"printf '%s' '[{"content":"Piped","status":"pending"}]' | dc-todo-write --stdin && dc-todo-read --json"#,
+                dir.path(),
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(piped.exit_code, 0, "stderr={}", piped.stderr);
+        assert!(piped.stdout.contains("[ ] Piped"));
+        assert!(piped.stdout.contains(r#""content":"Piped""#));
+
+        // 3. Without a BrushTodoContext, the builtins are not registered.
+        let no_scope = brush_todo::scope(
+            None,
+            execute(
+                "dc-todo-read",
+                dir.path(),
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_ne!(no_scope.exit_code, 0);
     }
 }
