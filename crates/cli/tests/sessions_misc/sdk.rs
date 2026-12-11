@@ -1234,6 +1234,78 @@ async fn sdk_unanswered_question_returns_a_tool_result_and_finishes() {
 }
 
 #[tokio::test]
+async fn deep_confirmation_rule_reaches_print_and_sdk_hosts() {
+    // A question about a format triggers Deep reasoning without asking for a tool call.
+    let prompt = "Which output format should I use?";
+    for (sdk, can_answer, yolo) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let server = Server::start(false, Mode::Text).await;
+        let root = tempfile::tempdir().unwrap();
+        if sdk {
+            let mut client = Client::start(root.path(), &server, &["--permission-mode", "ask"]);
+            client
+                .send(initialize_request("init", json!({"canUseTool":can_answer})))
+                .await;
+            assert_eq!(
+                client.frame("control_response").await["response"]["subtype"],
+                "success"
+            );
+            client.send(user(prompt)).await;
+            assert_eq!(client.result().await["is_error"], false);
+            assert!(client.finish().await.0.success());
+        } else {
+            let mut cmd = fixture_cli();
+            cmd.current_dir(root.path())
+                .arg("--data-dir")
+                .arg(root.path().join("data"))
+                .args(["--base-url", &server.url, "--api-format", "openai"])
+                .args([
+                    "--model",
+                    "fixture-model",
+                    "--api-key-env",
+                    "DCL_FIXTURE_KEY",
+                ])
+                .env("DCL_FIXTURE_KEY", "fixture-only")
+                .stdin(Stdio::null());
+            if yolo {
+                cmd.arg("--yolo");
+            } else {
+                cmd.args(["--permission-mode", "ask"]);
+            }
+            let child = cmd.args(["--print", prompt]).kill_on_drop(true).output();
+            let output = tokio::time::timeout(Duration::from_secs(20), child)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let requests = server.fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let messages = requests[0]["messages"].to_string();
+        assert_eq!(
+            messages.matches("You are in deep reasoning mode.").count(),
+            1
+        );
+        assert_eq!(
+            messages.contains("MUST ask for user confirmation"),
+            can_answer
+        );
+        assert_eq!(
+            messages.contains("There is no confirmation step in this mode"),
+            !can_answer
+        );
+    }
+}
+
+#[tokio::test]
 async fn plain_print_unanswered_question_returns_a_tool_result_and_finishes() {
     let server = Server::start(false, Mode::Question).await;
     let root = tempfile::tempdir().unwrap();

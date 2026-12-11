@@ -577,13 +577,20 @@ impl ToolLoopExecutor {
     }
 
     pub(in crate::native_engine) fn apply_reasoning_prompt(&mut self) {
-        if matches!(self.reasoning_mode, ReasoningMode::Deep) {
-            if let Some(ref sp) = self.system_prompt {
-                self.system_prompt = Some(format!("{}\n\nYou are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.", sp));
+        use crate::permissions::PermissionMode::*;
+
+        self.deep_confirmation_rule = (self.reasoning_mode == ReasoningMode::Deep).then(|| {
+            let mode = self.permission_manager.as_ref().map(|m| m.get_mode()).unwrap_or_default();
+            let ask = match mode {
+                AskPermissions | AcceptEdits | PlanMode => self.permission_host_available,
+                Auto | BypassPermissions | DontAsk => false,
+            };
+            if ask {
+                "For any destructive operations, you MUST ask for user confirmation before proceeding."
             } else {
-                self.system_prompt = Some("You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.".to_string());
+                "There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
             }
-        }
+        });
     }
 
     pub(super) async fn execute_scoped(&mut self, main_turn: bool) -> Result<(String, Option<String>)> {

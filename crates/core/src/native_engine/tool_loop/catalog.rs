@@ -579,6 +579,13 @@ impl ToolLoopExecutor {
     /// lists travel in the first user message, not here.
     pub(super) fn request_system_prompt(&self) -> Option<String> {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
+        if let Some(rule) = self.deep_confirmation_rule {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str("You are in deep reasoning mode. ");
+            prompt.push_str(rule);
+        }
         if !self.session_system_rules.is_empty() {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");

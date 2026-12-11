@@ -6,6 +6,7 @@ impl ToolLoopExecutor {
         &mut self,
         gate: &AutoCompactionGate,
     ) -> Result<(String, Option<String>)> {
+        self.apply_reasoning_prompt();
         let messages = self.build_openai_messages()?;
         self.continue_openai(
             gate,
@@ -25,9 +26,6 @@ impl ToolLoopExecutor {
         cursor: Continuation<OpenAIMessage>,
     ) -> Result<(String, Option<String>)> {
         let mut conversation_messages = cursor.messages;
-        if cursor.iteration == 0 {
-            self.apply_reasoning_prompt();
-        }
 
         let mut full_text = cursor.text;
         let mut stop_reason = None;

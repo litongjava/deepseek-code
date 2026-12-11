@@ -151,6 +151,76 @@ fn a_non_interactive_executor_keeps_the_question_tool_and_reports_no_user() {
     assert!(prompt.contains("- Interactive user: no (do not call AskUserQuestion)"));
 }
 
+#[test]
+fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
+    use crate::permissions::PermissionMode::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    executor.reasoning_mode = ReasoningMode::Deep;
+    for (mode, asks_with_host) in [
+        (AskPermissions, true),
+        (AcceptEdits, true),
+        (PlanMode, true),
+        (Auto, false),
+        (BypassPermissions, false),
+        (DontAsk, false),
+    ] {
+        executor.permission_manager.as_ref().unwrap().set_mode(mode);
+        for host in [true, false] {
+            executor.permission_host_available = host;
+            executor.apply_reasoning_prompt();
+            let prompt = executor.request_system_prompt().unwrap();
+            let expected = if host && asks_with_host {
+                "You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding."
+            } else {
+                "You are in deep reasoning mode. There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
+            };
+            assert_eq!(
+                prompt.lines().next(),
+                Some(expected),
+                "{mode:?} host={host}"
+            );
+            assert_eq!(prompt.matches("You are in deep reasoning mode.").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
+    use crate::permissions::PermissionMode::{AskPermissions, DontAsk};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    let manager = executor.permission_manager.clone().unwrap();
+    let base = crate::prompt::compose_system_prompt_in(None, PromptProfile::Code);
+    executor.system_prompt = Some(base.clone());
+    executor.reasoning_mode = ReasoningMode::Deep;
+    manager.set_mode(AskPermissions);
+    executor.apply_reasoning_prompt();
+    let asking = executor.request_system_prompt().unwrap();
+    manager.set_mode(DontAsk);
+    assert_eq!(executor.request_system_prompt().unwrap(), asking);
+
+    executor.apply_reasoning_prompt();
+    let unattended = executor.request_system_prompt().unwrap();
+    let (old_prefix, old_tail) = crate::prompt::split_tail(&asking).unwrap();
+    let (new_prefix, new_tail) = crate::prompt::split_tail(&unattended).unwrap();
+    assert_eq!(old_prefix, base);
+    assert_eq!(new_prefix, base);
+    assert!(old_tail.contains("MUST ask for user confirmation"));
+    assert!(new_tail.contains("There is no confirmation step"));
+    assert!(!new_tail.contains(&old_tail));
+    executor.apply_reasoning_prompt();
+    assert_eq!(executor.request_system_prompt().unwrap(), unattended);
+
+    for mode in [ReasoningMode::Quick, ReasoningMode::Standard] {
+        executor.reasoning_mode = mode;
+        executor.apply_reasoning_prompt();
+        assert_eq!(executor.request_system_prompt().unwrap(), base);
+    }
+}
+
 #[tokio::test]
 async fn context_search_follows_loading_settings_and_session_scope() {
     use crate::runtime::{RuntimePaths, SessionStore};
