@@ -585,6 +585,26 @@ pub(crate) fn print_recorded_rows(text: &str) -> std::io::Result<()> {
     print_local(text, false)
 }
 
+/// Writes a queued user prompt in the standard `❯ ...` format and retains the
+/// exact rows in scrollback, matching `TerminalInput::frontend_prompt`.
+pub(crate) fn print_recorded_prompt(text: &str) -> std::io::Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Ok(());
+    }
+    release_handoff();
+    let mut history = scrollback::Scrollback::handoff();
+    let mut out = crate::terminal_output::stderr_locked();
+    prompt_display::write_recorded(
+        &mut out,
+        &mut history,
+        text,
+        size().0.saturating_sub(1) as usize,
+        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
+    )?;
+    out.flush()
+}
+
 fn print_local(text: &str, wrap: bool) -> std::io::Result<()> {
     use std::io::Write;
     release_handoff();
