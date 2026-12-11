@@ -194,13 +194,8 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
             assert_eq!(
                 operations,
                 [
-                    "repo_view",
-                    "issue_list",
-                    "issue_view",
                     "issue_create",
                     "issue_comment",
-                    "pr_list",
-                    "pr_view",
                     "pr_status",
                     "pr_prepare",
                     "pr_create",
@@ -223,7 +218,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                 Scenario::Read => calls_frame(&[(
                     "gh-call",
                     "GitHub",
-                    json!({"operation":"repo_view","repo":"octo/demo"}),
+                    json!({"operation":"pr_review_threads","repo":"octo/demo","number":7}),
                 )]),
                 Scenario::Mutation => calls_frame(&[(
                     "gh-mutation",
@@ -253,9 +248,9 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                         panic!("the read result is not JSON ({error}): {result}")
                     });
                     assert_eq!(result["is_error"], false, "{result}");
-                    assert_eq!(result["operation"], "repo_view");
-                    assert_eq!(result["repository"]["name_with_owner"], "octo/demo");
-                    assert_eq!(result["repository"]["owner"], "octo");
+                    assert_eq!(result["operation"], "pr_review_threads");
+                    assert_eq!(result["total_count"], 1);
+                    assert_eq!(result["threads"][0]["thread_id"], "PRRT_demo");
                 }
                 Scenario::Mutation | Scenario::PushApproval => {
                     // A refused call returns a plain explanation instead of a
@@ -291,7 +286,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
     }
 }
 
-/// A fake `gh` that records every argv and emits a repository object.
+/// Record argv; serve thread queries and the read-only push approval preview.
 fn fake_gh(root: &std::path::Path) -> std::path::PathBuf {
     let bin = root.join("ghbin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -300,9 +295,10 @@ fn fake_gh(root: &std::path::Path) -> std::path::PathBuf {
     crate::test_executable::write(
         &program,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncat > /dev/null\nprintf '%s' '{payload}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncat > /dev/null\ncase $1 in\n  api) printf '%s' '{threads}';;\n  repo) printf '%s' '{repo}';;\n  *) exit 1;;\nesac\n",
             log = log.display(),
-            payload = r#"{"nameWithOwner":"octo/demo","name":"demo","owner":{"login":"octo"},"description":"Fake repo","url":"https://github.com/octo/demo","defaultBranchRef":{"name":"main"},"isPrivate":false,"isFork":false,"stargazerCount":3,"visibility":"PUBLIC","pushedAt":"2026-01-01T00:00:00Z","hasIssuesEnabled":true}"#,
+            repo = json!({"nameWithOwner":"octo/demo","url":"https://github.com/octo/demo","isFork":false,"defaultBranchRef":{"name":"main"}}),
+            threads = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_demo","isResolved":false,"comments":{"totalCount":0,"nodes":[]}}]}}}}}),
         ),
     )
     .unwrap();
@@ -515,7 +511,7 @@ async fn github_read_runs_through_the_executor_with_hooks_and_history() {
         &session,
         std::path::Path::new(&harness.path),
         &["--permission-mode", "bypassPermissions"],
-        "read the repository",
+        "read the unresolved review threads",
         &[],
         &harness.fixture,
     )
@@ -530,10 +526,7 @@ async fn github_read_runs_through_the_executor_with_hooks_and_history() {
     // The fake gh really ran, with an argument vector (no shell).
     let argv = std::fs::read_to_string(harness.root.path().join("gh-argv.log")).unwrap();
     let argv: Vec<&str> = argv.lines().collect();
-    assert_eq!(argv[0], "repo", "{argv:?}");
-    assert_eq!(argv[1], "view", "{argv:?}");
-    assert_eq!(argv[2], "octo/demo", "{argv:?}");
-    assert_eq!(argv[3], "--json", "{argv:?}");
+    assert_eq!(argv, ["api", "graphql", "--input", "-"]);
 
     // Hooks fired for the tool with its own invocation identity.
     let journal = hook_journal(&harness.root.path().join("github-hooks.jsonl"));
@@ -542,7 +535,10 @@ async fn github_read_runs_through_the_executor_with_hooks_and_history() {
     assert_eq!(journal[1]["hook_event_name"], "PostToolUse", "{journal:?}");
     for entry in &journal {
         assert_eq!(entry["tool_name"], "GitHub", "{entry}");
-        assert_eq!(entry["tool_input"]["operation"], "repo_view", "{entry}");
+        assert_eq!(
+            entry["tool_input"]["operation"], "pr_review_threads",
+            "{entry}"
+        );
     }
     let pre_id = journal[0]["tool_use_id"].as_str().unwrap();
     assert_eq!(pre_id, journal[1]["tool_use_id"], "{journal:?}");
@@ -566,11 +562,11 @@ async fn github_read_runs_through_the_executor_with_hooks_and_history() {
     assert_ne!(rows[0].id, "gh-call", "{rows:?}");
     assert_eq!(rows[0].is_error, 0, "{rows:?}");
     assert!(
-        rows[0].input.contains("repo_view") && rows[0].input.contains("octo/demo"),
+        rows[0].input.contains("pr_review_threads") && rows[0].input.contains("octo/demo"),
         "{rows:?}"
     );
     assert!(
-        rows[0].output.contains("octo/demo"),
+        rows[0].output.contains("PRRT_demo"),
         "the stored output is not the normalized result: {rows:?}"
     );
 

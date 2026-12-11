@@ -1017,6 +1017,15 @@ impl PermissionManager {
                 ToolSetting,
             );
         }
+        // An obsolete read cannot run, even after approval. Give the caller its Bash equivalent.
+        if context.tool_name == "GitHub" {
+            if let Some(reason) = context.tool_input["operation"]
+                .as_str()
+                .and_then(crate::tools::github::removed_read_message)
+            {
+                return decision(PermissionResult::Denied(reason), ToolSetting);
+            }
+        }
         if enforce_network_rules || (launch_restrictions && mode == PermissionMode::BypassPermissions) {
             if actions.contains(&PermissionAction::Confirm) {
                 return decision(self.request_confirmation(context), ExplicitRule);
@@ -1041,9 +1050,7 @@ impl PermissionManager {
                     context.tool_input["operation"].as_str(),
                     Some("get" | "list" | "merge" | "sources")
                 ))
-            // One tool, two authorities: listing and viewing GitHub data is a
-            // read, while creating, commenting and merging are mutations. The
-            // tool name alone cannot decide that.
+            // PR workflow reads do not authorize writes through the same tool.
             || (context.tool_name == "GitHub"
                 && crate::tools::github::is_read_operation(
                     context.tool_input["operation"].as_str(),
@@ -1878,14 +1885,7 @@ mod policy_tests {
     fn github_reads_are_read_only_and_writes_need_approval() {
         // One tool covers both: the operation, not the tool name, decides.
         let plan = manager(PermissionMode::PlanMode);
-        for operation in [
-            "repo_view",
-            "issue_list",
-            "issue_view",
-            "pr_list",
-            "pr_view",
-            "pr_prepare",
-        ] {
+        for operation in ["pr_prepare", "pr_status", "pr_review_threads"] {
             let mut call = context("GitHub");
             call.tool_input = serde_json::json!({"operation":operation});
             assert_eq!(
@@ -1905,6 +1905,8 @@ mod policy_tests {
             "pr_create",
             "pr_comment",
             "pr_merge",
+            "pr_reply",
+            "pr_resolve_thread",
         ] {
             let mut call = context("GitHub");
             call.tool_input = serde_json::json!({"operation":operation});
@@ -1925,6 +1927,17 @@ mod policy_tests {
                 manager(PermissionMode::BypassPermissions).check_permission(&call),
                 PermissionResult::Granted,
                 "{operation}"
+            );
+        }
+        for mode in [
+            PermissionMode::PlanMode,
+            PermissionMode::AskPermissions,
+            PermissionMode::DontAsk,
+        ] {
+            let mut call = context("GitHub");
+            call.tool_input = serde_json::json!({"operation":"pr_view"});
+            assert!(
+                matches!(manager(mode).check_permission(&call), PermissionResult::Denied(reason) if reason.contains("gh pr view <n>"))
             );
         }
         // A missing operation is not silently a read.
@@ -2825,7 +2838,7 @@ mod policy_tests {
         allow("SendMessage", serde_json::json!({"to":"peer","content":"hi"}));
         allow("TaskStop", serde_json::json!({"task_id":"t"}));
         allow("team", serde_json::json!({"operation":"list"}));
-        allow("GitHub", serde_json::json!({"operation":"pr_view"}));
+        allow("GitHub", serde_json::json!({"operation":"pr_status"}));
         allow("Config", serde_json::json!({"operation":"get"}));
         allow("WebFetch", serde_json::json!({"url":"https://docs.python.org/3/","prompt":"p"}));
         // Public https needs no review; plaintext, local hosts and other
