@@ -14,7 +14,25 @@
 
 ## 项目地图：按任务找入口
 
-项目地图由 Agent 维护，见 [.agents/knowledge/OVERVIEW.md](.agents/knowledge/OVERVIEW.md)。在本仓库根目录运行 CodeGraph，而不是在包含多个仓库的上级目录：`codegraph node compose_customized` 看实现，`codegraph callers compose_customized` 找调用方，`codegraph impact cache_blocks` 查改动会影响谁。同名符号可用 `--file` 限定；遇到索引标注文件已变更，以工作区源码为准。
+在本仓库根目录运行 CodeGraph，而不是在包含多个仓库的上级目录：`codegraph node compose_customized` 看实现，`codegraph callers compose_customized` 找调用方，`codegraph impact cache_blocks` 查改动会影响谁。同名符号可用 `--file` 限定；遇到索引标注文件已变更，以工作区源码为准。
+
+- Bash 与输出预览: `crates/core/src/tools/bash_process.rs`, `crates/core/src/tools/bash_spill.rs`, `crates/core/src/native_engine/model_tool_output.rs`
+- CLI 启动与会话: `crates/cli/src/main.rs`, `crates/cli/src/session.rs`, `crates/cli/src/worker_frontend.rs`
+- Desktop 前端与 Bridge: `src/api/customization.ts`, `crates/server/src/bridge/routes/customization.rs`, `src-tauri/src/lib.rs`
+- GitHub 工具: `crates/core/src/tools/github.rs`, `crates/core/src/tools/github`
+- MCP: `crates/core/src/mcp`, `crates/cli/src/mcp_menu.rs`
+- Provider 面板: `crates/cli/src/provider_panel.rs`
+- ToolScript: `crates/toolscript`, `crates/core/src/native_engine/toolscript_job.rs`
+- 会话存储: `crates/core/src/runtime.rs`, `crates/core/src/db/session_store`, `crates/core/src/db/message_repo.rs`
+- 定时任务: `src/components/SettingsPage.tsx`, `crates/core/src/scheduler`
+- 工具循环: `crates/core/src/native_engine/tool_loop.rs`, `crates/core/src/native_engine/tool_loop`
+- 权限判定: `crates/core/src/permissions`, `crates/core/src/native_engine/tool_loop/permission_check.rs`
+- 界面语言: `src/locales`, `src/hooks/useI18n.ts`
+- 桌面操控: `crates/computer-use`, `crates/computer-control`
+- 系统提示词: `crates/core/src/prompt`, `crates/core/src/native_engine/engine_core.rs`, `crates/core/src/performance/mod.rs`
+- 经验文件: `crates/core/src/experience.rs`, `crates/core/src/experience`
+- 配置与 /config: `crates/cli/src/config.rs`, `crates/cli/src/interactive_config.rs`, `crates/cli/src/settings_dialog.rs`, `crates/core/src/config`
+- 项目知识: `crates/core/src/project_knowledge`, `crates/core/src/prompt/knowledge.rs`, `crates/cli/src/doctor_commands/knowledge.rs`
 
 ## Build, Test, and Development Commands
 

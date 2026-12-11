@@ -23,7 +23,7 @@ pub(super) fn report(root: &Path, paths: &RuntimePaths) -> Result<(Vec<String>, 
     let costs = knowledge::render_report(scan.overview.as_ref(), &scan.cards).context_tokens;
     let mut rows = vec![format!(
         "Project knowledge: {}",
-        if enabled { "on" } else { "off" }
+        if enabled { "on" } else { "off for sessions" }
     )];
     let mut invalid = false;
     if let Some(o) = &scan.overview {

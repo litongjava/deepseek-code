@@ -101,13 +101,14 @@ async fn project_knowledge_doctor_rows_strict_exit_and_config() {
     let result = doctor(true).await;
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(result.status.success(), "{text}");
-    assert!(text.contains("Project knowledge: on\nOverview: absent"));
-    let row = text
-        .lines()
-        .find(|s| s.starts_with("router | .agents/knowledge/router.md | unknown base | "))
-        .unwrap();
-    assert!(row.rsplit(' ').next().unwrap().parse::<u64>().unwrap() > 0);
-    for val in ["false", "true"] {
+    assert!(text.contains("Project knowledge: off for sessions\nOverview: absent"));
+    let row = "router | .agents/knowledge/router.md | unknown base | ";
+    assert!(text.lines().any(|s| s.strip_prefix(row) == Some("0")));
+    assert_eq!(
+        run(data.path(), &["config", "show"]).await["knowledge"]["enabled"],
+        false
+    );
+    for val in ["true", "false"] {
         assert!(
             output(data.path(), &["config", "set", "knowledge.enabled", val])
                 .await
@@ -118,6 +119,14 @@ async fn project_knowledge_doctor_rows_strict_exit_and_config() {
             run(data.path(), &["config", "show"]).await["knowledge"]["enabled"],
             val == "true"
         );
+        if val == "true" {
+            let result = doctor(true).await;
+            assert!(result.status.success());
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(text.contains("Project knowledge: on\nOverview: absent"));
+            let cost = text.lines().find_map(|s| s.strip_prefix(row)).unwrap();
+            assert!(cost.parse::<u64>().unwrap() > 0);
+        }
     }
     std::fs::write(dir.join("bad.md"), "no header").unwrap();
     assert!(!doctor(true).await.status.success());

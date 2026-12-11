@@ -31,7 +31,8 @@ impl Turn {
         tools: impl FnOnce() -> anyhow::Result<Vec<ToolDefinition>>,
     ) -> anyhow::Result<(Option<String>, Option<knowledge::CardHints>)> {
         let block = match frozen_reminder(&self.block_path) {
-            Some(saved) => saved,
+            // A disabled session must not send an earlier opt-in's frozen block.
+            Some(saved) => saved.filter(|_| self.scan.is_some()),
             None => {
                 let block = match &self.scan {
                     Some(s) if s.overview.is_some() || !s.cards.is_empty() => {
@@ -122,4 +123,58 @@ fn changes(root: &Path, session: &str, scan: &knowledge::Scan) -> Vec<String> {
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_omits_project_knowledge_block_changes_and_hints() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = crate::services::session_messages::context(root.path()).unwrap();
+        let cards = ws.path().join(".agents/knowledge");
+        std::fs::create_dir_all(&cards).unwrap();
+        let card = |name| {
+            std::fs::write(
+                cards.join(format!("{name}.md")),
+                format!("---\nname: {name}\ndescription: Routes\npaths: src/**\n---\n"),
+            )
+            .unwrap();
+        };
+        card("routes");
+        let turn = |id| {
+            prepare(
+                root.path(),
+                id,
+                Some(ws.path()),
+                knowledge::enabled(&ctx),
+                true,
+            )
+        };
+        let assert_off = |id| {
+            let t = turn(id);
+            assert!(t.changes.is_empty());
+            assert!(matches!(
+                t.finish(|| panic!("no catalog needed")).unwrap(),
+                (None, None)
+            ));
+        };
+        assert_off("default");
+        knowledge::set_enabled(&ctx, true).unwrap();
+        let (frozen, hints) = turn("opt-in").finish(|| Ok(Vec::new())).unwrap();
+        assert!(frozen.is_some() && hints.is_some());
+        card("new");
+        knowledge::set_enabled(&ctx, false).unwrap();
+        assert_off("opt-in");
+        knowledge::set_enabled(&ctx, true).unwrap();
+        assert_eq!(
+            turn("opt-in")
+                .finish(|| panic!("already frozen"))
+                .unwrap()
+                .0,
+            frozen
+        );
+    }
 }

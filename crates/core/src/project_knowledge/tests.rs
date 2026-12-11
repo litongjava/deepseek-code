@@ -139,13 +139,13 @@ fn map_items_need_no_specific_heading_and_only_items_get_stale_marks() {
 }
 
 #[test]
-fn switch_defaults_on_and_persists_independently() {
+fn switch_defaults_off_and_persists_independently() {
     let ws = tempdir().unwrap();
     let ctx = || crate::services::session_messages::context(ws.path()).unwrap();
+    assert!(!enabled(&ctx()));
+    set_enabled(&ctx(), true).unwrap();
     assert!(enabled(&ctx()));
     set_enabled(&ctx(), false).unwrap();
     assert!(!enabled(&ctx()));
     assert!(crate::experience::enabled(&ctx()));
-    set_enabled(&ctx(), true).unwrap();
-    assert!(enabled(&ctx()));
 }

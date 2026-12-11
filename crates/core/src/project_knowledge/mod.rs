@@ -154,7 +154,7 @@ pub fn enabled(context: &ServiceContext) -> bool {
         .global_setting(GlobalSetting::MachinePreference(SETTING))
         .ok()
         .flatten()
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 pub fn set_enabled(context: &ServiceContext, enabled: bool) -> anyhow::Result<()> {

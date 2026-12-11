@@ -20,7 +20,7 @@ pub(super) fn read_events(protocol: &str, step: usize) -> Vec<Value> {
     }
 }
 
-async fn covered_read(protocol: &'static str) {
+async fn covered_read(protocol: &'static str, opt_in: bool) {
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().join("project");
     let cards = ws.join(".agents/knowledge");
@@ -31,18 +31,37 @@ async fn covered_read(protocol: &'static str) {
     };
     card("route");
     let data = temp.path().join("data");
-    let (mock, base, _server) = server(protocol, true).await;
-    run(&data, &ws, &base, protocol, None, "first read").await;
     let ctx = ServiceContext::open(
         RuntimePaths::new(data.clone()).unwrap(),
         Arc::new(EnvironmentCredentials),
     )
     .unwrap();
+    if opt_in {
+        deepseek_code_core::project_knowledge::set_enabled(&ctx, true).unwrap();
+    }
+    let (mock, base, _server) = server(protocol, true).await;
+    run(&data, &ws, &base, protocol, None, "first read").await;
     let id = ctx.db.latest_code(&ws).unwrap().unwrap().id;
     card("other");
     run(&data, &ws, &base, protocol, Some(&id), "resumed read").await;
     let requests = mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
+    if !opt_in {
+        for request in requests.iter() {
+            let messages = request["messages"].to_string();
+            for marker in [
+                "# Project knowledge",
+                "New knowledge:",
+                "This area has a project knowledge card:",
+            ] {
+                assert!(!messages.contains(marker), "unexpected {marker}");
+            }
+        }
+        assert!(requests[1]["messages"]
+            .to_string()
+            .contains("covered source marker"));
+        return;
+    }
     let first = first_user_text(&requests[0]);
     assert_eq!(first.matches("# Project knowledge").count(), 1);
     assert!(first.find("# Experience").unwrap() < first.find("# Project knowledge").unwrap());
@@ -100,10 +119,15 @@ async fn covered_read(protocol: &'static str) {
 
 #[tokio::test]
 async fn openai_covered_read_hint_survives_resume() {
-    covered_read("openai").await;
+    covered_read("openai", true).await;
 }
 
 #[tokio::test]
 async fn anthropic_covered_read_hint_survives_resume() {
-    covered_read("anthropic").await;
+    covered_read("anthropic", true).await;
+}
+
+#[tokio::test]
+async fn default_config_sends_no_knowledge_block_changes_or_covered_read_hint() {
+    covered_read("openai", false).await;
 }
