@@ -14,6 +14,7 @@ fn only_read_operations_are_classified_as_reads() {
         "issue_view",
         "pr_list",
         "pr_view",
+        "pr_review_threads",
     ] {
         assert!(super::is_read_operation(Some(operation)), "{operation}");
     }
@@ -23,6 +24,8 @@ fn only_read_operations_are_classified_as_reads() {
         "pr_create",
         "pr_comment",
         "pr_merge",
+        "pr_reply",
+        "pr_resolve_thread",
         "repo_delete",
     ] {
         assert!(!super::is_read_operation(Some(operation)), "{operation}");

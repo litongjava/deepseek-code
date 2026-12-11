@@ -180,8 +180,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
             assert_eq!(results[0].0, "ToolLoad", "{results:?}");
             // The model sees one text line; the schemas travel in `tools`.
             assert_eq!(
-                results[0].1,
-                "Loaded GitHub. Available from the next request.",
+                results[0].1, "Loaded GitHub. Available from the next request.",
                 "{results:?}"
             );
             let schema = tool_parameters(body, "GitHub");
@@ -204,6 +203,9 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                     "pr_create",
                     "pr_comment",
                     "pr_merge",
+                    "pr_review_threads",
+                    "pr_reply",
+                    "pr_resolve_thread",
                 ],
                 "{schema}"
             );
@@ -321,7 +323,7 @@ struct StoredCall {
 
 /// The durable tool-call rows for one tool in one session.
 fn stored_calls(data: &std::path::Path, session: &str, tool: &str) -> Vec<StoredCall> {
-    let conn = fixture_sql::shard_connection(data,session).unwrap();
+    let conn = fixture_sql::shard_connection(data, session).unwrap();
     conn.busy_timeout(Duration::from_secs(10)).unwrap();
     let mut stmt = conn
         .prepare(

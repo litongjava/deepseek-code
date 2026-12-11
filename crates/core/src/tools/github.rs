@@ -18,6 +18,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+mod review_threads;
+
 /// The operations this tool exposes. Anything else is refused before running.
 const OPERATIONS: &[&str] = &[
     "repo_view",
@@ -30,6 +32,9 @@ const OPERATIONS: &[&str] = &[
     "pr_create",
     "pr_comment",
     "pr_merge",
+    "pr_review_threads",
+    "pr_reply",
+    "pr_resolve_thread",
 ];
 
 const READ_OPERATIONS: &[&str] = &[
@@ -38,6 +43,7 @@ const READ_OPERATIONS: &[&str] = &[
     "issue_view",
     "pr_list",
     "pr_view",
+    "pr_review_threads",
 ];
 
 /// Literal shell command and its typed replacement. Reads and unsupported gh
@@ -222,15 +228,19 @@ pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read and write GitHub issues, pull requests and repository details through the gh CLI".into()),
         name: "GitHub".into(),
-        description: "Read and write GitHub issues, pull requests and repository details through the `gh` CLI already installed and signed in on this machine. Supported operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_create, pr_comment, pr_merge. Reads return normalized JSON; issue_list and pr_list are paginated with page/per_page and report next_page when GitHub has more; only issue_list accepts a labels filter. Writes pass the body literally on stdin, report a URL and identifier, and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\" because repeating it could create a duplicate. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. merge always names a method, accepts match_head_commit as a safety guard, and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
+        description: "Read and write GitHub issues, pull requests and repository details through the signed-in `gh` CLI. Operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_create, pr_comment, pr_merge; pr_review_threads, pr_reply, pr_resolve_thread. Reads return normalized JSON. issue_list and pr_list use page/per_page and return next_page; only issue_list accepts a labels filter. pr_review_threads uses cursor/per_page and returns next_cursor, the PR-wide total_count and this page's unresolved_count before filtering. It includes up to 30 comments per thread. Use a returned thread_id to reply or change its resolved state. Writes pass body text on stdin and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\"; check GitHub before trying again. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. pr_merge accepts match_head_commit as a safety guard and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "operation":{"type":"string","enum":OPERATIONS,"description":"Which GitHub operation to run."},
                 "repo":{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$","description":"Repository as owner/name. Omit to use the repository of the current directory."},
-                "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_view, issue_comment, pr_view, pr_comment and pr_merge."},
+                "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_view, issue_comment, pr_view, pr_comment, pr_merge and pr_review_threads."},
+                "thread_id":{"type":"string","description":"Review thread node ID returned by pr_review_threads (not a comment ID). Required for pr_reply and pr_resolve_thread."},
+                "include_resolved":{"type":"boolean","default":false,"description":"For pr_review_threads, also return resolved threads. By default only unresolved threads are shown, including outdated ones."},
+                "cursor":{"type":"string","description":"For pr_review_threads, pass next_cursor from the previous page. Omit for the first page."},
+                "resolve":{"type":"boolean","default":true,"description":"For pr_resolve_thread, true marks the thread resolved; false reopens it."},
                 "title":{"type":"string","description":"Title for issue_create or pr_create."},
-                "body":{"type":"string","description":format!("Body text for create or comment. Sent literally on stdin; at most {MAX_WRITE_BODY} bytes. pr_merge does not take a body.")},
+                "body":{"type":"string","description":format!("Body text for create, comment or pr_reply. Replies require non-blank text. Sent on stdin; at most {MAX_WRITE_BODY} bytes. pr_merge does not take a body.")},
                 "labels":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Labels to add on create, or to filter issue_list by. pr_list does not accept labels: the GitHub REST pull request list has no label parameter, so passing labels with pr_list is refused before gh runs."},
                 "state":{"type":"string","enum":["open","closed","all"],"default":"open","description":"State filter for issue_list and pr_list."},
                 "base":{"type":"string","description":"Base branch for pr_create."},
@@ -279,7 +289,6 @@ pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str
     if READ_OPERATIONS.contains(&operation.as_str()) {
         return read(&program, cwd, &operation, repo.as_deref(), &input, timeout).await;
     }
-    debug_assert!(canonical_gh_command(&operation).is_some());
     write(&program, cwd, &operation, repo.as_deref(), &input, timeout).await
 }
 
@@ -517,6 +526,7 @@ async fn read(
                 }
             })
         }
+        "pr_review_threads" => review_threads::list(program, cwd, repo, input, timeout).await,
         _ => list(program, cwd, operation, repo, input, timeout).await,
     }
 }
@@ -573,7 +583,7 @@ fn finish_read(operation: &str, run: Run, project: impl FnOnce(&Value) -> Value)
     }
     let mut result = project(&value);
     if let Some(object) = result.as_object_mut() {
-        object.insert("is_error".into(), json!(false));
+        object.entry("is_error").or_insert(json!(false));
         object.insert("operation".into(), json!(operation));
     }
     Ok(result)
@@ -949,6 +959,15 @@ fn excerpt(text: &str) -> String {
 
 // ---- writes ----
 
+fn stdin_file(text: &str) -> Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile().context("Creating the body file")?;
+    file.write_all(text.as_bytes())
+        .context("Writing the body file")?;
+    file.rewind().context("Rewinding the body file")?;
+    Ok(file)
+}
+
 async fn write(
     program: &Path,
     cwd: &str,
@@ -960,32 +979,7 @@ async fn write(
     let (args, body) = write_arguments(operation, repo, input)?;
     // The body is handed to gh on stdin from a temp file, so newlines, quotes
     // and leading dashes are data and never options.
-    let body_file = match &body {
-        Some(text) => {
-            let file = tempfile::tempfile().context("Creating the body file")?;
-            {
-                use std::io::Write;
-                let mut writer = &file;
-                writer
-                    .write_all(text.as_bytes())
-                    .context("Writing the body file")?;
-            }
-            // Writing advanced the offset, and a duplicated descriptor shares
-            // it, so rewind before gh reads: otherwise gh starts at EOF.
-            {
-                use std::io::{Seek, SeekFrom};
-                (&file)
-                    .seek(SeekFrom::Start(0))
-                    .context("Rewinding the body file")?;
-            }
-            Some(file)
-        }
-        None => None,
-    };
-    let stdin = match &body_file {
-        Some(file) => Some(file.try_clone().context("Duplicating the body file")?),
-        None => None,
-    };
+    let stdin = body.as_deref().map(stdin_file).transpose()?;
     let run = Run {
         value: run_gh(program, cwd, &args, stdin, timeout).await?,
     };
@@ -997,6 +991,9 @@ async fn write(
     }
     if !run.success() {
         return Ok(write_failure(operation, &run));
+    }
+    if matches!(operation, "pr_reply" | "pr_resolve_thread") {
+        return review_threads::mutation_result(operation, input, run);
     }
     let stdout = run.stdout().trim().to_owned();
     let url = first_url(&stdout);
@@ -1100,6 +1097,9 @@ fn write_arguments(
     repo: Option<&str>,
     input: &Value,
 ) -> Result<(Vec<String>, Option<String>)> {
+    if matches!(operation, "pr_reply" | "pr_resolve_thread") {
+        return review_threads::mutation_arguments(operation, input);
+    }
     let mut args: Vec<String> = Vec::new();
     let (command, subcommand) = match operation {
         "issue_create" => ("issue", "create"),
