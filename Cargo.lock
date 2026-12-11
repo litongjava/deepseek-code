@@ -2366,6 +2366,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "snow",
+ "subprocess",
  "tar",
  "tempfile",
  "thiserror 1.0.69",
@@ -8496,6 +8497,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "subprocess"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357bfac1d7af31600c3d45744ac453a4a25fc0f8b2ebe22db07d147745711cff"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

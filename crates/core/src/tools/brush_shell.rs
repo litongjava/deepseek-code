@@ -79,7 +79,7 @@ pub fn run_internal_role_from_args() -> Option<i32> {
             Some(run_dc_tool_from_env(tool, &forwarded))
         }
         "brush" if !bare_or_help => Some(run_brush_subcommand(rest)),
-        "applet" if !bare_or_help => Some(run_bundled_coreutil(rest)),
+        APPLET_SUBCOMMAND if !bare_or_help => Some(dispatch_applet(rest, true)),
         _ => None,
     }
 }
@@ -108,6 +108,10 @@ fn bundled_utility_names() -> Vec<String> {
 /// Dispatch a bundled coreutil invocation (`args[0]` is the utility name,
 /// e.g. `"ls"` or `"find"`). Returns the process exit code.
 pub fn run_bundled_coreutil(args: &[OsString]) -> i32 {
+    dispatch_applet(args, false)
+}
+
+fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
     let Some(name) = args.first().and_then(|s| s.to_str()) else {
         eprintln!("dcl applet: missing utility name");
         return 2;
@@ -134,7 +138,39 @@ pub fn run_bundled_coreutil(args: &[OsString]) -> i32 {
         eprintln!("dcl applet: unknown bundled utility '{name}'");
         return 127;
     };
-    entry(args.to_vec())
+    // Both uucore::util_name() and some utilities' own diagnostics read the
+    // process argv[0], not the argument iterator supplied to the registry.
+    if std::env::args_os().next().as_ref() == args.first() {
+        return entry(args.to_vec());
+    }
+
+    // The public applet CLI and Brush launchers without arg0 support arrive
+    // with the host's name. Exec::arg0 sets it on Windows as well as Unix.
+    let run = || -> std::io::Result<i32> {
+        let cmd = subprocess::Exec::cmd(std::env::current_exe()?)
+            .arg0(name)
+            .arg(APPLET_SUBCOMMAND)
+            .args(args.iter().cloned());
+        #[cfg(unix)]
+        if at_startup {
+            // Keep the standalone applet PID and signal semantics. Never
+            // replace a host that has already started its runtime.
+            use subprocess::ExecExt;
+            return cmd.exec_replace().map(|never| match never {});
+        }
+        #[cfg(not(unix))]
+        let _ = at_startup;
+        let status = cmd.join()?;
+        Ok(match (status.code(), status.signal()) {
+            (Some(code), _) => code as i32,
+            (_, Some(signal)) => 128 + signal,
+            _ => 1,
+        })
+    };
+    run().unwrap_or_else(|err| {
+        eprintln!("{name}: {err}");
+        1
+    })
 }
 
 fn run_exec_role(args: &[OsString]) -> i32 {
@@ -451,17 +487,10 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
         launch_args.push(context.command_name.clone());
         launch_args.extend(self.args);
 
-        // Show the dispatcher in process listings (`dcl applet tee ...`) instead
-        // of pretending the executable is the utility. uutils still receives the
-        // utility name as its own argv[0] through `launch_args`.
-        let argv0 = exe
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| exe.to_string_lossy().into_owned());
         let request = compose_launch_request(
             &context,
             &exe,
-            &argv0,
+            &context.command_name,
             &launch_args,
             ProgramEnvironment::Command,
         );

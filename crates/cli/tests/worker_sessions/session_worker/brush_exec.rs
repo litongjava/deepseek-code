@@ -45,7 +45,11 @@ async fn foreground_and_background_exec_keep_the_same_worker() {
             true,
             "exec /bin/sh -c 'echo bg-error >&2; exit 9'",
         ),
-        ("next", false, "echo still-here"),
+        (
+            "next",
+            false,
+            "builtin ls nonexistent; builtin cat nonexistent; echo still-here",
+        ),
     ] {
         let command = format!("echo {label} >> calls; {script}; echo {label} >> after");
         let prompt = json!([{"name":"Bash","input":{"shell":"brush","command":command,"run_in_background":background}}]).to_string();
@@ -90,6 +94,10 @@ async fn foreground_and_background_exec_keep_the_same_worker() {
             );
         } else {
             assert!(output.contains("still-here"), "{output}");
+            let finished: Value = serde_json::from_str(output).unwrap();
+            let stderr = finished["stderr"].as_str().unwrap();
+            let prefixes: Vec<_> = stderr.lines().map(|line| line.split(':').next()).collect();
+            assert_eq!(prefixes, [Some("ls"), Some("cat")], "{stderr}");
         }
         let status = worker::runtime_status(&paths.data_dir, &session).await;
         assert_eq!(status.state, "reachable");

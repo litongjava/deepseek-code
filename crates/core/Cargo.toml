@@ -78,6 +78,7 @@ globset = "0.4"
 brush-core = "0.6"
 brush-builtins = "0.3"
 brush-coreutils-builtins = { version = "0.2", features = ["coreutils.all"] }
+subprocess = "1.2.3"
 brush-winnow-args-adapter = "0.1"
 winnow-args = { version = "0.6", features = ["derive", "help-text"] }
 findutils = "0.11"
