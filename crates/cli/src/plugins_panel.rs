@@ -175,9 +175,11 @@ impl PanelCache {
         let context = crate::services::context(paths)?;
         deepseek_code_core::skills::SkillsManager::with_path(paths.data_dir.join("skills"))
             .ensure_installed()?;
-        let mut commands =
-            deepseek_code_core::skills::discovery::discover(&paths.data_dir, &session.workspace)?;
-        commands.extend(deepseek_code_core::services::plugins::skill_commands(
+        let mut commands = deepseek_code_core::skills::discovery::discover_unfiltered(
+            &paths.data_dir,
+            &session.workspace,
+        );
+        commands.extend(deepseek_code_core::services::plugins::all_skill_commands(
             &context,
         )?);
         let states = states::load(&paths.data_dir);
@@ -469,7 +471,7 @@ fn source_label(name: &str, path: &Path, workspace: &Path, data_dir: &Path) -> S
     if deepseek_code_core::skills::discovery::is_bundled_path(path, data_dir) {
         return "built-in".to_owned();
     }
-    if path.starts_with(workspace.join(".claude")) {
+    if path.starts_with(workspace.join(".claude")) || path.starts_with(workspace.join(".agents")) {
         return "project".to_owned();
     }
     "user".to_owned()
@@ -2566,5 +2568,92 @@ mod tests {
         cache.ensure_tab(Scope::Tools, 1, &paths, &session).await.unwrap();
         assert!(cache.skills_loaded);
         assert!(cache.usage.as_ref().unwrap().skills.contains_key("demo"));
+    }
+
+    #[tokio::test]
+    async fn load_skills_includes_mode_disabled_user_and_project_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let user_skill = paths.data_dir.join("skills/deepseek-browser-use");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(
+            user_skill.join("SKILL.md"),
+            "---\nname: deepseek-browser-use\ndescription: Browser automation\n---\nUse dsb.\n",
+        )
+        .unwrap();
+
+        let project_skill = workspace.join(".agents/skills/project-helper");
+        std::fs::create_dir_all(&project_skill).unwrap();
+        std::fs::write(
+            project_skill.join("SKILL.md"),
+            "---\nname: project-helper\ndescription: Project helper\n---\nHelp.\n",
+        )
+        .unwrap();
+
+        let mut code_mode = deepseek_code_core::modes::ModeConfig::default_code();
+        code_mode.skills =
+            deepseek_code_core::modes::ResourceFilter::selected(["skill-creator".into()]);
+        deepseek_code_core::modes::upsert_mode(&paths.data_dir, code_mode).unwrap();
+        deepseek_code_core::modes::set_workspace_mode(&paths.data_dir, &workspace, "code").unwrap();
+
+        let mut provider = deepseek_code_core::runtime::provider_from_config(
+            &crate::config::provider_template("deepseek-chat"),
+        );
+        provider.id = "deepseek".into();
+        let cli = <crate::Cli as clap::Parser>::try_parse_from([
+            "dcl",
+            "--data-dir",
+            paths.data_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut session = Session::open(
+            &cli,
+            &paths,
+            crate::config::Selection {
+                providers: vec![provider],
+                provider_id: "deepseek".into(),
+                model: "deepseek-chat".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        session.workspace = workspace.clone();
+
+        let model = load(&paths, &session, Scope::Skills).await.unwrap();
+        let browser = model
+            .skills
+            .iter()
+            .find(|s| s.name == "deepseek-browser-use")
+            .expect("mode-disabled user skill must still appear in /skills");
+        assert_eq!(browser.state, SkillState::Off);
+        assert_eq!(browser.source, "user");
+
+        let helper = model
+            .skills
+            .iter()
+            .find(|s| s.name == "project-helper")
+            .expect("mode-disabled project skill must still appear in /skills");
+        assert_eq!(helper.state, SkillState::Off);
+        assert_eq!(helper.source, "project");
+
+        deepseek_code_core::modes::set_mode_skill_enabled(
+            &paths.data_dir,
+            &workspace,
+            "deepseek-browser-use",
+            true,
+            &["skill-creator".into()],
+        )
+        .unwrap();
+        let reloaded = load(&paths, &session, Scope::Skills).await.unwrap();
+        let browser = reloaded
+            .skills
+            .iter()
+            .find(|s| s.name == "deepseek-browser-use")
+            .unwrap();
+        assert_eq!(browser.state, SkillState::User);
     }
 }

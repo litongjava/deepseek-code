@@ -15,7 +15,10 @@ mod legacy;
 mod official;
 mod materialized;
 mod claude_code;
-pub use materialized::{all_skill_commands, command_hooks, set_mcp_enabled, skill_commands, sync_mcp};
+pub use materialized::{
+    all_skill_commands, command_hooks, set_mcp_enabled, skill_commands,
+    skill_commands_for_workspace, sync_mcp,
+};
 pub use legacy::import_legacy;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -253,7 +253,10 @@ fn startup_loaded_skill_names(paths: &RuntimePaths, session: &session::Session) 
         deepseek_code_core::skills::discovery::discover(&paths.data_dir, &session.workspace)
             .unwrap_or_default();
     if let Ok(context) = services::context(paths) {
-        if let Ok(plugin_skills) = deepseek_code_core::services::plugins::skill_commands(&context) {
+        if let Ok(plugin_skills) = deepseek_code_core::services::plugins::skill_commands_for_workspace(
+            &context,
+            Some(&session.workspace),
+        ) {
             commands.extend(plugin_skills);
         }
     }

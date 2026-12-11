@@ -1030,7 +1030,10 @@ impl ToolLoopExecutor {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut skills = crate::services::plugins::skill_commands(context)?;
+        let mut skills = crate::services::plugins::skill_commands_for_workspace(
+            context,
+            Some(&workspace),
+        )?;
         skills.extend(crate::skills::discovery::discover(root, &workspace)?);
         let lines = skills
             .values()

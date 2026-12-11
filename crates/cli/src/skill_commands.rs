@@ -364,7 +364,10 @@ pub(crate) fn discover_commands(
 ) -> anyhow::Result<BTreeMap<String, deepseek_code_core::skills::discovery::SkillCommand>> {
     let data_dir = &context.paths.data_dir;
     SkillsManager::with_path(data_dir.join("skills")).ensure_installed()?;
-    let mut discovered = deepseek_code_core::services::plugins::skill_commands(context)?;
+    let mut discovered = deepseek_code_core::services::plugins::skill_commands_for_workspace(
+        context,
+        Some(workspace),
+    )?;
     discovered.extend(deepseek_code_core::skills::discovery::discover(data_dir, workspace)?);
     Ok(discovered)
 }
@@ -419,7 +422,7 @@ pub async fn state_command(
     SkillsManager::with_path(paths.data_dir.join("skills")).ensure_installed()?;
     let stored = states::load(&paths.data_dir);
     let installed = discovery::installed_bundled_skills(&paths.data_dir);
-    let discovered = discovery::discover(&paths.data_dir, workspace)?;
+    let discovered = discovery::discover_unfiltered(&paths.data_dir, workspace);
     let is_bundled = |name: &str| {
         discovered.get(name).map_or_else(
             || installed.contains_key(name),
@@ -439,7 +442,7 @@ pub async fn state_command(
             names.extend(installed.keys().cloned());
             names.extend(discovered.keys().cloned());
             names.extend(
-                deepseek_code_core::services::plugins::skill_commands(&context)?.into_keys(),
+                deepseek_code_core::services::plugins::all_skill_commands(&context)?.into_keys(),
             );
             Ok(names
                 .iter()
@@ -455,7 +458,7 @@ pub async fn state_command(
                 || discovered.contains_key(name)
                 || crate::services::context(paths)
                     .and_then(|context| {
-                        deepseek_code_core::services::plugins::skill_commands(&context)
+                        deepseek_code_core::services::plugins::all_skill_commands(&context)
                     })?
                     .contains_key(name);
             anyhow::ensure!(known, "Unknown skill {name}");

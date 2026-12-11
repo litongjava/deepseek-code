@@ -1487,7 +1487,10 @@ impl QueryEngine {
         })
         .await?;
         let workspace_path = workspace.to_string_lossy().into_owned();
-        let mut discovered_skills = crate::services::plugins::skill_commands(&plugin_context)?;
+        let mut discovered_skills = crate::services::plugins::skill_commands_for_workspace(
+            &plugin_context,
+            Some(&workspace),
+        )?;
         crate::skills::SkillsManager::with_path(plugin_context.paths.data_dir.join("skills"))
             .ensure_installed()?;
         discovered_skills.extend(crate::skills::discovery::discover(
