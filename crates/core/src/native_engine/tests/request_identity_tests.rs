@@ -414,6 +414,16 @@ fn request_identity_covers_every_model_provider_post() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        // These tools each POST to one reader service, not to a model. Keep
+        // any additional POST in either file subject to review.
+        if matches!(
+            relative.as_str(),
+            "core/src/tools/web.rs" | "core/src/tools/web_playwright.rs"
+        ) && text.matches(".post(").count() == 1
+            && text.contains(".post(endpoint)")
+        {
+            continue;
+        }
         if !allowed(&relative) && !text.contains("RequestIdentity") {
             failures.push(relative);
         }
