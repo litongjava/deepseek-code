@@ -17,6 +17,7 @@ pub(crate) mod reasoning;
 pub mod request_options;
 pub mod token_counter;
 pub mod opencode_catalog;
+pub mod models_dev;
 pub mod task_context;
 pub mod context_compressor;
 pub mod workspace;
