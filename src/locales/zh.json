@@ -1030,6 +1030,12 @@
     "configFile": "配置文件"
   },
   "providerSettings": {
+    "knownProviders": "已知第三方供应商",
+    "searchProviders": "按供应商名称、ID 或主机名搜索",
+    "catalogPage": "第 {page}/{total} 页",
+    "catalogCached": "缓存于 {date}",
+    "catalogError": "无法加载供应商目录。",
+    "catalogKeyHint": "请输入 API 密钥。此供应商的密钥环境变量名为 {env}。",
     "codexCache": "Codex Responses — 缓存复用 (openai-codex-responses)",
     "modelIdInvalid": "模型 ID 不能为空或重复",
     "inputTypeRequired": "每个模型至少选择一种输入类型",

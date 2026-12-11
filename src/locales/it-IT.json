@@ -1030,6 +1030,12 @@
     "configFile": "File di configurazione"
   },
   "providerSettings": {
+    "knownProviders": "Provider di terze parti noti",
+    "searchProviders": "Cerca per nome, ID o host del provider",
+    "catalogPage": "Pagina {page}/{total}",
+    "catalogCached": "In cache dal {date}",
+    "catalogError": "Impossibile caricare il catalogo dei provider.",
+    "catalogKeyHint": "Inserisci la tua chiave API. Il provider usa la variabile {env} per la chiave.",
     "codexCache": "Risposte del Codex: riutilizzo della cache (risposte-codex-openai)",
     "modelIdInvalid": "Gli ID modello devono essere univoci e non vuoti",
     "inputTypeRequired": "Seleziona almeno un tipo di input per ogni modello",

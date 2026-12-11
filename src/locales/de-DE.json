@@ -1030,6 +1030,12 @@
     "configFile": "Konfigurationsdatei"
   },
   "providerSettings": {
+    "knownProviders": "Bekannte Drittanbieter",
+    "searchProviders": "Nach Anbietername, ID oder Host suchen",
+    "catalogPage": "Seite {page}/{total}",
+    "catalogCached": "Zwischengespeichert am {date}",
+    "catalogError": "Der Anbieterkatalog konnte nicht geladen werden.",
+    "catalogKeyHint": "Gib deinen API-Schlüssel ein. Die Schlüsselvariable des Anbieters heißt {env}.",
     "codexCache": "Codex Responses – Cache-Wiederverwendung (openai-codex-responses)",
     "modelIdInvalid": "Modell-IDs müssen eindeutig sein und dürfen nicht leer sein",
     "inputTypeRequired": "Wählen Sie für jedes Modell mindestens einen Eingabetyp aus",

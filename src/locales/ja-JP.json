@@ -1030,6 +1030,12 @@
     "configFile": "設定ファイル"
   },
   "providerSettings": {
+    "knownProviders": "既知のサードパーティプロバイダー",
+    "searchProviders": "プロバイダー名、ID、ホストで検索",
+    "catalogPage": "{page}/{total} ページ",
+    "catalogCached": "キャッシュ日：{date}",
+    "catalogError": "プロバイダーカタログを読み込めませんでした。",
+    "catalogKeyHint": "API キーを入力してください。このプロバイダーのキー用環境変数は {env} です。",
     "codexCache": "Codex Responses — キャッシュの再利用 (openai-codex-responses)",
     "modelIdInvalid": "モデル ID は一意である必要があり、空であってはなりません",
     "inputTypeRequired": "すべてのモデルに対して少なくとも 1 つの入力タイプを選択してください",

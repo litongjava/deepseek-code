@@ -1030,6 +1030,12 @@
     "configFile": "Yapılandırma dosyası"
   },
   "providerSettings": {
+    "knownProviders": "Bilinen üçüncü taraf sağlayıcılar",
+    "searchProviders": "Sağlayıcının adına, kimliğine veya ana makinesine göre ara",
+    "catalogPage": "Sayfa {page}/{total}",
+    "catalogCached": "Önbellek tarihi: {date}",
+    "catalogError": "Sağlayıcı kataloğu yüklenemedi.",
+    "catalogKeyHint": "API anahtarınızı girin. Sağlayıcı, anahtar için {env} değişkenini kullanır.",
     "codexCache": "Codex Yanıtları - önbelleğin yeniden kullanımı (openai-codex yanıtları)",
     "modelIdInvalid": "Model kimlikleri benzersiz olmalı ve boş olmamalıdır",
     "inputTypeRequired": "Her model için en az bir giriş türü seçin",

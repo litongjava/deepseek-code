@@ -1030,6 +1030,12 @@
     "configFile": "設定檔"
   },
   "providerSettings": {
+    "knownProviders": "已知第三方供應商",
+    "searchProviders": "依供應商名稱、ID 或主機名稱搜尋",
+    "catalogPage": "第 {page}/{total} 頁",
+    "catalogCached": "快取日期：{date}",
+    "catalogError": "無法載入供應商目錄。",
+    "catalogKeyHint": "請輸入 API 金鑰。此供應商的金鑰環境變數名稱為 {env}。",
     "codexCache": "Codex Responses — 快取重用 (openai-codex-responses)",
     "modelIdInvalid": "模型 ID 不可為空或重複",
     "inputTypeRequired": "每個模型至少選擇一種輸入類型",

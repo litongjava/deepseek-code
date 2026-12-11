@@ -1030,6 +1030,12 @@
     "configFile": "Configuratiebestand"
   },
   "providerSettings": {
+    "knownProviders": "Bekende externe aanbieders",
+    "searchProviders": "Zoeken op naam, ID of host van de aanbieder",
+    "catalogPage": "Pagina {page}/{total}",
+    "catalogCached": "Opgeslagen in de cache op {date}",
+    "catalogError": "De aanbiederscatalogus kon niet worden geladen.",
+    "catalogKeyHint": "Voer je API-sleutel in. De aanbieder gebruikt de sleutelvariabele {env}.",
     "codexCache": "Codex-antwoorden - hergebruik van cache (openai-codex-responses)",
     "modelIdInvalid": "Model-ID's moeten uniek zijn en niet leeg",
     "inputTypeRequired": "Selecteer voor elk model minimaal één invoertype",

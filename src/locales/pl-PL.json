@@ -1030,6 +1030,12 @@
     "configFile": "Plik konfiguracyjny"
   },
   "providerSettings": {
+    "knownProviders": "Znani dostawcy zewnętrzni",
+    "searchProviders": "Szukaj według nazwy, identyfikatora lub hosta dostawcy",
+    "catalogPage": "Strona {page}/{total}",
+    "catalogCached": "W pamięci podręcznej od {date}",
+    "catalogError": "Nie udało się wczytać katalogu dostawców.",
+    "catalogKeyHint": "Wpisz swój klucz API. Dostawca używa dla niego zmiennej {env}.",
     "codexCache": "Odpowiedzi na Kodeks — ponowne wykorzystanie pamięci podręcznej (odpowiedzi na kodeks)",
     "modelIdInvalid": "Identyfikatory modeli muszą być unikalne i nie puste",
     "inputTypeRequired": "Wybierz co najmniej jeden typ wejścia dla każdego modelu",

@@ -1030,6 +1030,12 @@
     "configFile": "ไฟล์การกำหนดค่า"
   },
   "providerSettings": {
+    "knownProviders": "ผู้ให้บริการภายนอกที่รู้จัก",
+    "searchProviders": "ค้นหาด้วยชื่อผู้ให้บริการ ID หรือโฮสต์",
+    "catalogPage": "หน้า {page}/{total}",
+    "catalogCached": "แคชเมื่อ {date}",
+    "catalogError": "โหลดรายการผู้ให้บริการไม่ได้",
+    "catalogKeyHint": "ป้อนคีย์ API ของคุณ ผู้ให้บริการใช้ตัวแปร {env} สำหรับคีย์นี้",
     "codexCache": "การตอบสนองของ Codex - การใช้แคชซ้ำ (openai-codex-responses)",
     "modelIdInvalid": "รหัสโมเดลต้องไม่ซ้ำกันและไม่เว้นว่าง",
     "inputTypeRequired": "เลือกประเภทอินพุตอย่างน้อยหนึ่งประเภทสำหรับทุกรุ่น",

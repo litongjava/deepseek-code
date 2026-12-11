@@ -1030,6 +1030,12 @@
     "configFile": "Configuration file"
   },
   "providerSettings": {
+    "knownProviders": "Known third-party providers",
+    "searchProviders": "Search by provider name, ID or host",
+    "catalogPage": "Page {page}/{total}",
+    "catalogCached": "Cached {date}",
+    "catalogError": "Could not load the provider catalog.",
+    "catalogKeyHint": "Enter your API key. The provider calls its key variable {env}.",
     "codexCache": "Codex Responses — cache reuse (openai-codex-responses)",
     "modelIdInvalid": "Model IDs must be unique and not empty",
     "inputTypeRequired": "Select at least one input type for every model",

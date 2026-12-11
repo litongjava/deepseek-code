@@ -1030,6 +1030,12 @@
     "configFile": "Berkas konfigurasi"
   },
   "providerSettings": {
+    "knownProviders": "Penyedia pihak ketiga yang dikenal",
+    "searchProviders": "Cari berdasarkan nama, ID, atau host penyedia",
+    "catalogPage": "Halaman {page}/{total}",
+    "catalogCached": "Disimpan dalam cache pada {date}",
+    "catalogError": "Katalog penyedia tidak dapat dimuat.",
+    "catalogKeyHint": "Masukkan kunci API Anda. Penyedia menggunakan variabel {env} untuk kunci tersebut.",
     "codexCache": "Respons Codex - penggunaan kembali cache (respon-openai-codex)",
     "modelIdInvalid": "ID model harus unik dan tidak boleh kosong",
     "inputTypeRequired": "Pilih setidaknya satu jenis masukan untuk setiap model",

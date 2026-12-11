@@ -1030,6 +1030,12 @@
     "configFile": "Конфигурационный файл"
   },
   "providerSettings": {
+    "knownProviders": "Известные сторонние провайдеры",
+    "searchProviders": "Поиск по имени, ID или хосту провайдера",
+    "catalogPage": "Страница {page}/{total}",
+    "catalogCached": "Копия от {date}",
+    "catalogError": "Не удалось загрузить каталог провайдеров.",
+    "catalogKeyHint": "Введите свой ключ API. Провайдер использует для него переменную {env}.",
     "codexCache": "Ответы Кодекса — повторное использование кэша (openai-codex-responses)",
     "modelIdInvalid": "Идентификаторы моделей должны быть уникальными и не пустыми.",
     "inputTypeRequired": "Выберите хотя бы один тип ввода для каждой модели.",

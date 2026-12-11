@@ -1030,6 +1030,12 @@
     "configFile": "Tệp cấu hình"
   },
   "providerSettings": {
+    "knownProviders": "Nhà cung cấp bên thứ ba đã biết",
+    "searchProviders": "Tìm theo tên, ID hoặc máy chủ của nhà cung cấp",
+    "catalogPage": "Trang {page}/{total}",
+    "catalogCached": "Đã lưu vào bộ nhớ đệm ngày {date}",
+    "catalogError": "Không thể tải danh mục nhà cung cấp.",
+    "catalogKeyHint": "Nhập khóa API của bạn. Nhà cung cấp dùng biến {env} cho khóa này.",
     "codexCache": "Phản hồi Codex - tái sử dụng bộ đệm (phản hồi openai-codex)",
     "modelIdInvalid": "ID mẫu phải là duy nhất và không được trống",
     "inputTypeRequired": "Chọn ít nhất một loại đầu vào cho mỗi kiểu máy",

@@ -1030,6 +1030,12 @@
     "configFile": "Archivo de configuración"
   },
   "providerSettings": {
+    "knownProviders": "Proveedores externos conocidos",
+    "searchProviders": "Buscar por nombre, ID o servidor del proveedor",
+    "catalogPage": "Página {page}/{total}",
+    "catalogCached": "Guardado en caché el {date}",
+    "catalogError": "No se pudo cargar el catálogo de proveedores.",
+    "catalogKeyHint": "Ingresa tu clave de API. El proveedor llama {env} a su variable de clave.",
     "codexCache": "Respuestas del Codex: reutilización de la caché (openai-codex-responses)",
     "modelIdInvalid": "Los ID de modelo deben ser únicos y no estar vacíos.",
     "inputTypeRequired": "Seleccione al menos un tipo de entrada para cada modelo",
