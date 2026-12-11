@@ -3,7 +3,7 @@ name: tool-loop
 description: 修改双协议的工具调用、并发调度、耗时事件或结果提醒时读。
 paths: crates/core/src/native_engine/tool_loop.rs, crates/core/src/native_engine/tool_loop/**
 symbols: continue_openai, continue_anthropic, tool_batches, execute_tool_batch, dispatch_tool_call, execute_builtin_tool, CardHints::for_result
-verified_at: 6174f1b1b7508857f62b04a92f67a6af23f223eb
+verified_at: a4cbfe6b3d2c8885e3b73001e784b5a3f5640194
 ---
 ## 职责
 
@@ -23,6 +23,7 @@ verified_at: 6174f1b1b7508857f62b04a92f67a6af23f223eb
 - `builtins.rs::run_builtin_inner_with_id` 要先把 `execute_builtin_tool` 的 future 放到堆上，再传入批准、权限、编辑会话和 brush 的任务局部作用域。只在最外层装箱不能限制构造这些嵌套 future 时的栈占用。
 - `workspace_cwd` 是项目与权限的依据，不能随工具的默认目录改变。OpenAI 和 Anthropic 每步刷新记忆前都调用 `recover_removed_workspace`；`get_workspace_cwd` 只为本回合的工具选择临时 cwd。记忆索引刷新和历史重放都经 `memory_files/prompt.rs` 的 `memory_for_prompt`，不会把临时 cwd 当成项目记忆来源。
 - `openai.rs::continue_openai` 读取的是归一化 SSE，不是网络活动：Responses 适配器 `provider_runtime/events.rs::State::responses` 在工具项完成时才交付参数。内容开始后的空闲期限由 `stream_retry.rs::BodyIdle` 在解码前按非空 HTTP 正文分块计时；不能用工具循环两次收到事件的间隔判断断流。
+- 内容前的读取超时由 `stream_retry.rs::attempts_with_budget` 在同一请求内重试，不另建助手消息。内置适配器先在 `provider_runtime.rs::provider_decoder` 检查原始帧，再对归一化事件使用同一 `empty_prelude_value`；直连协议也用它检查 SSE。三种协议的空增量都不应触发内容后的恢复策略，终止标记、未知内容和未完成的数据行仍须保守处理。
 
 `calls.rs::run_tool_batch` 在每个模型调用的 `ToolUseDone` 前按本地调用标识发出 `ToolBodyDuration`。内置工具在本体运行时计时；在 `dispatch_tool_call` 内完成的工具也要在执行时取耗时，不能到交付结果时再计时。CLI 的 `session.rs` 用同一数值显示工具行、保存耗时；不要用协议提前发出的 `ToolUseStart` 推算排队调用的执行时间。原始协议调用 ID 只用于协议配对。`coaching.rs` 的 `BashCoachingState::build_turn_reminder` 是独立提醒，不与单个结果末尾的知识卡提示混用。
 

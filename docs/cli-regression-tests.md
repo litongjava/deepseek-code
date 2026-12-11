@@ -804,6 +804,7 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 - `cargo test --locked -p deepseek-code-core --lib config::tests`：`[http].pool_idle_timeout_secs` 默认 300、显式值解析及缺省旧文件兼容。
 - `cargo test --locked -p deepseek-code-core --lib buffered_model_requests_keep_the_total_deadline`：直连 OpenAI 与直连 Anthropic 的缓冲请求仍受各自总超时约束，缓慢正文超时后只发送一次且不含 `stream:true`。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::stream_timeout_uses_idle_configuration_for_all_model_transports`：真实 CLI 在本地正值空闲配置下覆盖四种模型传输的健康流、内容后静默、只有响应头、两次 POST 恢复、内置 Responses 单次与退避取消，以及内置 Chat 的原始边界。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::prelude_stall_`：Chat（内置与直连）、Responses 和 Anthropic 各自在角色握手或空增量后停在保活注释中。核对仅两次 POST、一次配置的退避、请求 ID 不变；CLI 输出一次回答，SQLite 会话历史恰有一条助手消息。
 - `cargo test --locked -p deepseek-code-core --lib typed_stream_body_timeout_survives_the_retry_layer`：正文读取超时、终端标记、提前 EOF、提供方超时形状的 SSE 错误与响应头前超时在共享重试层后的类型化事实（见下方第 18 条）。
 - `cargo test --locked -p deepseek-code-core --lib native_engine::stream_retry::idle_tests::`：Responses 和 Chat 各用 20 毫秒间隔发送工具参数，再分块发送一条保活注释；两段各自超过测试的 1 秒空闲期限。确认 Read 成功执行一次、第二次请求返回最终答复。若正文开始后连接保持打开但不再发字节，两种协议都应报空闲超时，不重放、不执行工具。生产期限仍为 90 秒。
 - `cargo test --locked -p deepseek-code-core --lib single_attempt_chat_stream_never_spends_a_second_post`：内置与直连 Chat 传输在单次预算下，503、响应头停顿、空握手正文超时与 307 重定向都只产生一次物理 POST（见下方第 18 条）。

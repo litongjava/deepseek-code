@@ -264,11 +264,20 @@ where
                 let parsed = crate::streaming::sse_parser::consume_sse_payloads(&unparsed);
                 unparsed = parsed.remainder;
                 // Unknown events, completion, errors and any content commit the stream.
-                if pending.len() > 65_536 || parsed.payloads.iter().any(|event| !empty_prelude(event)) {
+                if unparsed.len() > 65_536 || parsed.payloads.iter().any(|event| !empty_prelude(event)) {
                     exposed = true;
                     idle.0.store(true, Ordering::Relaxed);
                     unparsed.clear();
                     yield std::mem::take(&mut pending);
+                } else if pending.len() > 65_536 {
+                    // Bound buffering without treating a long run of metadata as content.
+                    // Forward only complete frames: a retry starts at a fresh frame boundary.
+                    let end = pending.rfind("\n\n").map(|i| i + 2).into_iter()
+                        .chain(pending.rfind("\n\r\n").map(|i| i + 3)).max().unwrap_or(0);
+                    if end != 0 {
+                        let remainder = pending.split_off(end);
+                        yield std::mem::replace(&mut pending, remainder);
+                    }
                 }
             }
             let retryable_stream = failure
@@ -302,7 +311,7 @@ where
                 })
             });
             // A partial event is not proof of an empty response; preserve it unmodified.
-            if no_replay || exposed || !unparsed.trim().is_empty() || !transport_failure {
+            if no_replay || exposed || partial_sse_data(unparsed.as_bytes()) || !transport_failure {
                 if !pending.is_empty() { yield pending; }
                 if let Some(ref error) = failure {
                     let detail = RequestFailure::stream(error, Some(budget.used()), attempts.status(), exposed)
@@ -411,6 +420,18 @@ fn builder_opener(
     }
 }
 
+/// A split keep-alive comment or event header has no data to replay. An
+/// unfinished data line (or unrecognized framing) still needs the raw guard.
+pub(super) fn partial_sse_data(frame: &[u8]) -> bool {
+    frame.split(|&b| b == b'\n').any(|line| {
+        !line.iter().all(u8::is_ascii_whitespace)
+            && !line.starts_with(b":")
+            && !line.starts_with(b"event:")
+            && !line.starts_with(b"id:")
+            && !line.starts_with(b"retry:")
+    })
+}
+
 pub(super) fn empty_prelude(payload: &str) -> bool {
     serde_json::from_str::<Value>(payload)
         .map(|event| empty_prelude_value(&event))
@@ -420,6 +441,8 @@ pub(super) fn empty_prelude(payload: &str) -> bool {
 /// The same rules for a parsed event. Decoders classify raw provider data with
 /// this before normalization can drop or rewrite it.
 pub(super) fn empty_prelude_value(event: &Value) -> bool {
+    let empty_list = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let empty_text = |v: &Value| v.is_null() || v == "";
     if !event["error"].is_null()
         || !event["provider_content"].is_null()
         || event["response_content_started"] == true
@@ -432,11 +455,36 @@ pub(super) fn empty_prelude_value(event: &Value) -> bool {
             .as_array()
             .is_none_or(Vec::is_empty),
         Some("response.metadata") => true,
+        Some("response.output_item.added") => {
+            let item = &event["item"];
+            match item["type"].as_str() {
+                Some("message") => empty_list(&item["content"]),
+                Some("reasoning") => {
+                    empty_list(&item["summary"])
+                        && empty_list(&item["content"])
+                        && empty_text(&item["encrypted_content"])
+                }
+                _ => false, // In particular, a function_call starts a tool delta.
+            }
+        }
+        Some("response.content_part.added" | "response.reasoning_summary_part.added") => {
+            let part = &event["part"];
+            matches!(
+                part["type"].as_str(),
+                Some("output_text" | "reasoning_text" | "summary_text")
+            ) && empty_text(&part["text"])
+                && empty_list(&part["annotations"])
+        }
+        Some(
+            "response.output_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta",
+        ) => empty_text(&event["delta"]),
         Some("message_start") => {
             let message = &event["message"];
-            message["content"].as_array().is_some_and(Vec::is_empty)
+            message.is_object()
+                && empty_list(&message["content"])
                 && message["stop_reason"].is_null()
-                && message["usage"]["output_tokens"].as_u64().unwrap_or(0) == 0
         }
         Some("content_block_start") => {
             let block = &event["content_block"];
@@ -445,17 +493,29 @@ pub(super) fn empty_prelude_value(event: &Value) -> bool {
                     .iter()
                     .all(|key| block[*key].is_null() || block[*key] == "")
         }
+        Some("content_block_delta") => {
+            let delta = &event["delta"];
+            match delta["type"].as_str() {
+                Some("text_delta") => empty_text(&delta["text"]),
+                Some("thinking_delta") => empty_text(&delta["thinking"]),
+                Some("signature_delta") => empty_text(&delta["signature"]),
+                Some("input_json_delta") => empty_text(&delta["partial_json"]),
+                _ => false,
+            }
+        }
+        Some("content_block_stop") => true, // Content/tool starts already commit their block.
         None => event["choices"].as_array().is_some_and(|choices| {
             event["usage"]["completion_tokens"].as_u64().unwrap_or(0) == 0
                 && choices.iter().all(|choice| {
                     choice["finish_reason"].is_null()
                         && choice["delta"].as_object().is_some_and(|delta| {
-                            delta.iter().all(|(key, value)| {
-                                (key == "role" && value == "assistant")
-                                    || (matches!(
-                                        key.as_str(),
-                                        "content" | "reasoning_content" | "reasoning"
-                                    ) && (value.is_null() || value == ""))
+                            delta.iter().all(|(key, value)| match key.as_str() {
+                                "role" => value == "assistant" || value.is_null(),
+                                "content" => empty_text(value) || empty_list(value),
+                                "reasoning_content" | "reasoning" | "refusal" => empty_text(value),
+                                "tool_calls" => empty_list(value),
+                                "function_call" => value.is_null(),
+                                _ => false,
                             })
                         })
                 })

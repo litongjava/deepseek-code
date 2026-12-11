@@ -1036,7 +1036,7 @@ fn provider_decoder(
                     let has_partial = if api == "bedrock-converse-stream" {
                         !pending.is_empty()
                     } else {
-                        !pending.iter().all(u8::is_ascii_whitespace)
+                        super::stream_retry::partial_sse_data(&pending)
                     };
                     let failure = if barrier || has_partial {
                         anyhow::Error::new(super::stream_retry::NoReplay::with_terminal_marker(
