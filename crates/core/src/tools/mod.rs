@@ -223,7 +223,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Create a file or replace its whole contents".into()),
             name: "Write".to_string(),
-            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. For a partial change to an existing file, use Edit instead. The result reports the resolved path and how many bytes were written.".to_string(),
+            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. The result reports the resolved path and how many bytes were written.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

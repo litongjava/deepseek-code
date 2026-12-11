@@ -5,7 +5,7 @@ use super::*;
 pub(super) const MAX_OUTPUT_RECOVERIES: usize = 3;
 
 pub(super) fn output_limit_resume(limit: u32) -> String {
-    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. write a large file in parts: create it with Write, then append with Edit.")
+    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. create a large file in parts with smaller editing calls.")
 }
 
 pub(super) fn output_limit_notice(limit: u32, attempt: usize) -> EngineEvent {
@@ -515,7 +515,7 @@ impl ToolLoopExecutor {
                 self.conv_id.as_deref(),
             ) {
                 let path = crate::services::plans::path(root, session)?;
-                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path with Write/Edit. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
+                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
             }
         }
 

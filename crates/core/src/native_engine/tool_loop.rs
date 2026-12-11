@@ -249,6 +249,7 @@ pub struct ToolLoopExecutor {
     /// from leaking into sibling calls emitted in the same assistant turn.
     shell_cwd_batch: Arc<std::sync::Mutex<Option<TurnShellCwdBatch>>>,
     system_prompt: Option<String>,
+    pub(super) file_editing_slot: Option<crate::prompt::file_editing::Slot>,
     /// Snapshotted per turn, not per request: a resumed executor can use a new mode.
     deep_confirmation_rule: Option<&'static str>,
     max_tokens: u32,

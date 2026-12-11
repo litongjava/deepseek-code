@@ -494,9 +494,15 @@ async fn gpt_updates_empty_profile_with_apply_patch() {
     let requests = mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0]["model"], MODEL);
-    assert!(requests[0]["messages"]
-        .to_string()
-        .contains("with ApplyPatch, use a single Update File"));
+    for request in requests.iter() {
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("ApplyPatch (Add File)") && system.contains("ApplyPatch (Update File)")
+        );
+        let words = system.split(|c: char| !c.is_alphanumeric());
+        assert!(!words.clone().any(|w| matches!(w, "Edit" | "Write")));
+        assert!(system.contains("Update the supplied path in a single-file operation"));
+    }
     let names: Vec<_> = requests[0]["tools"]
         .as_array()
         .unwrap()

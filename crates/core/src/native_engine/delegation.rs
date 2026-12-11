@@ -1459,6 +1459,9 @@ impl ToolLoopExecutor {
         .with_bundled_resources(self.bundled_resources.clone())
         .with_search_config_path(self.search_config_path.clone().unwrap());
         child = child.with_response_schema(schema)?;
+        if !web_fetch {
+            child.file_editing_slot = self.file_editing_slot;
+        }
         child.allowed_directories = self.allowed_directories.clone();
         child.delegation_depth = self.delegation_depth + 1;
         child.durable_user_input = self.durable_user_input;

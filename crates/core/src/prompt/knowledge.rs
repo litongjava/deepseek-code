@@ -10,19 +10,6 @@ pub(crate) struct Turn {
     pub changes: Vec<String>,
 }
 
-fn editing_instruction(tools: &[ToolDefinition]) -> &'static str {
-    let has = |name| tools.iter().any(|tool| tool.name == name);
-    if has("ApplyPatch") {
-        return "use ApplyPatch";
-    }
-    match (has("Write"), has("Edit")) {
-        (true, true) => "use Write (new file) and Edit (existing file)",
-        (true, false) => "use Write for a new file",
-        (false, true) => "use Edit for an existing file",
-        (false, false) => "if editing is unavailable, report the needed change",
-    }
-}
-
 impl Turn {
     /// Resolve editors only for a new, nonempty prefix, after the executor's
     /// tool catalog has applied the session profile and agent restrictions.
@@ -36,7 +23,7 @@ impl Turn {
             None => {
                 let block = match &self.scan {
                     Some(s) if s.overview.is_some() || !s.cards.is_empty() => {
-                        let editors = editing_instruction(&tools()?);
+                        let editors = super::file_editing::instruction(&tools()?);
                         let text =
                             knowledge::render_with_editors(s.overview.as_ref(), &s.cards, editors)
                                 .text;

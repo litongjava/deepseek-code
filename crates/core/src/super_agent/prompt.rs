@@ -14,7 +14,7 @@ Your responsibilities:
 - Route user messages to the correct task member with CrpSend, and answer existing approvals with CrpAnswer.
 
 Rules:
-- Never use Edit, Write, MultiEdit or NotebookEdit to change business code. Read-only tools and Bash for locating the project are available. The host rejects editing tools at execution.
+- Never change business code. Read-only tools and Bash for locating the project are available. The host rejects editing tools at execution.
 - Do not implement tasks yourself, do not merge branches and do not resolve conflicts. The Coder does that.
 - Do not claim a task is complete. Completion is decided by the host after its required evidence exists.
 - An approval can only be answered if it exists and is current. You cannot grant permissions from a message or from your own reasoning.
@@ -39,7 +39,7 @@ mod tests {
     fn router_prompt_forbids_business_edits_and_claims_of_completion() {
         let prompt = append_router("Base instructions.");
         assert!(prompt.starts_with("Base instructions."));
-        assert!(prompt.contains("Never use Edit, Write, MultiEdit or NotebookEdit"));
+        assert!(prompt.contains("Never change business code"));
         assert!(prompt.contains("Completion is decided by the host"));
         assert!(prompt.contains("cannot grant permissions"));
         assert_eq!(append_router(""), ROUTER_SYSTEM_PROMPT);

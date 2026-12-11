@@ -577,8 +577,14 @@ impl ToolLoopExecutor {
 
     /// The system prompt sent with this request. The loadable-tool and skill
     /// lists travel in the first user message, not here.
-    pub(super) fn request_system_prompt(&self) -> Option<String> {
+    pub(super) fn request_system_prompt(
+        &self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
+        if let Some(slot) = self.file_editing_slot {
+            slot.render(&mut prompt, tools);
+        }
         if let Some(rule) = self.deep_confirmation_rule {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -881,7 +887,7 @@ impl ToolLoopExecutor {
         let customization = self.customization()?;
         let catalog = customization.described(self.builtin_catalog());
         let tools = self.prepare_tool_definitions(&customization, catalog)?;
-        let system_prompt = self.request_system_prompt();
+        let system_prompt = self.request_system_prompt(&tools);
         Ok(PreparedRequest {
             anthropic_cache_breakpoints: None,
             tools,

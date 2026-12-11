@@ -3092,6 +3092,16 @@ async fn sdk_cli_requests_default_core_tools_and_loads_an_on_demand_one() {
         assert_eq!(schema["required"], json!(["names"]));
         assert_eq!(schema["properties"]["names"]["items"]["type"], "string");
         let first = request_tool_names(&requests[0], anthropic);
+        for request in requests.iter() {
+            let system = if anthropic {
+                &request["system"]
+            } else {
+                &request["messages"][0]["content"]
+            }
+            .to_string();
+            assert!(system.contains("Write to create and Read, then Edit to update"));
+            assert!(!system.contains("ApplyPatch"));
+        }
         // Exactly the built-in defaults, each once. MCP tools keep their own
         // loading rules and are not part of the switches.
         let mut core: Vec<_> = deepseek_code_core::services::customization::CORE_TOOLS
@@ -3251,6 +3261,15 @@ async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it()
     assert_eq!(requests.len(), 3);
     assert!(responses_tool_names(&requests[0]).iter().any(|n| n == "ApplyPatch"));
     assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "ToolScript"));
+    for request in requests.iter() {
+        let system = request["instructions"].as_str().unwrap();
+        assert!(
+            system.contains("ApplyPatch (Add File)") && system.contains("ApplyPatch (Update File)")
+        );
+        assert!(!system
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "Edit" | "Write")));
+    }
     assert_eq!(std::fs::read(root.path().join("nested.txt")).unwrap(), b"from worker\n");
 }
 

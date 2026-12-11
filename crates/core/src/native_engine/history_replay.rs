@@ -916,10 +916,11 @@ impl ToolLoopExecutor {
         if snapshot["tools"].is_null() {
             return Ok(None);
         }
+        let tools: Vec<_> = serde::Deserialize::deserialize(&snapshot["tools"])
+            .context("Invalid tools in main request snapshot")?;
         Ok(Some(PreparedRequest {
-            tools: serde::Deserialize::deserialize(&snapshot["tools"])
-                .context("Invalid tools in main request snapshot")?,
-            system_prompt: snapshot_system_prompt(snapshot, || self.request_system_prompt())?,
+            system_prompt: snapshot_system_prompt(snapshot, || self.request_system_prompt(&tools))?,
+            tools,
             anthropic_cache_breakpoints: if snapshot["providerId"] == self.provider.provider.id
                 && snapshot["model"] == self.provider.model.id
             {

@@ -685,7 +685,7 @@ impl FileMemory {
                 } else {
                     ensure!(
                         matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit"),
-                        "Use Read, Edit, Write or a single-file ApplyPatch for profile memory"
+                        "Profile memory accepts only single-file reads, creates and updates"
                     );
                 }
                 ensure!(
@@ -780,7 +780,7 @@ impl FileMemory {
             );
             ensure!(
                 matches!(tool, "Read" | "Write" | "Edit" | "ApplyPatch"),
-                "Use Read/Write/Edit or an exact ApplyPatch deletion for memory"
+                "Indexed memory accepts only single-file reads, whole-file writes, text replacements or exact deletion patches"
             );
             if tool == "ApplyPatch" {
                 let lines = input["patch"]

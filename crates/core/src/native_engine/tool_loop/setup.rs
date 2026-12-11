@@ -54,6 +54,7 @@ impl ToolLoopExecutor {
             todo_reminder: TodoReminderState::default(),
             shell_cwd_batch: Arc::new(std::sync::Mutex::new(None)),
             system_prompt,
+            file_editing_slot: None,
             deep_confirmation_rule: None,
             max_tokens,
             max_tool_iterations: crate::config::OrchestrationConfig::max_tool_iterations(),
@@ -358,7 +359,7 @@ impl ToolLoopExecutor {
 
     pub fn with_permission_manager(mut self, manager: Arc<PermissionManager>) -> Self {
         if manager.get_mode() == crate::permissions::PermissionMode::PlanMode {
-            self.system_prompt.get_or_insert_with(String::new).push_str("\nThis turn starts in plan mode. Investigate and prepare a plan before implementation. Shell commands, including builds and tests, run directly unless the shared danger filter rejects them or an explicit ask/deny rule applies. Direct project editing tools remain blocked. Write a concrete Markdown implementation and verification plan to the dedicated session plan file using Write/Edit, then call ExitPlanMode (the legacy plan text parameter is also accepted). It requests explicit user approval of the execution mode, including a return to bypass when offered. Read, Glob and Grep may inspect files outside the project. CodeGraph initialization and index refresh may generate indexes in external reference directories using Shell; use an explicit directory in the command. MCP tools default to read-only unless their readOnlyHint explicitly says otherwise. Do not claim approval without a successful ExitPlanMode result.\n");
+            self.system_prompt.get_or_insert_with(String::new).push_str("\nThis turn starts in plan mode. Investigate and prepare a plan before implementation. Shell commands, including builds and tests, run directly unless the shared danger filter rejects them or an explicit ask/deny rule applies. Direct project editing tools remain blocked. Save a concrete Markdown implementation and verification plan to the dedicated session plan file, then call ExitPlanMode (the legacy plan text parameter is also accepted). It requests explicit user approval of the execution mode, including a return to bypass when offered. Read, Glob and Grep may inspect files outside the project. CodeGraph initialization and index refresh may generate indexes in external reference directories using Shell; use an explicit directory in the command. MCP tools default to read-only unless their readOnlyHint explicitly says otherwise. Do not claim approval without a successful ExitPlanMode result.\n");
         }
         self.permission_manager = Some(manager);
         self

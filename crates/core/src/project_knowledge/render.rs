@@ -47,11 +47,11 @@ pub fn render(overview: Option<&Overview>, cards: &[Card]) -> String {
 }
 
 pub fn render_report(overview: Option<&Overview>, cards: &[Card]) -> Rendered {
-    // The doctor has no request catalog; budget for the longer editing instruction.
+    // The doctor has no request catalog; budget for the longest editing instruction.
     render_with_editors(
         overview,
         cards,
-        "use Write (new file) and Edit (existing file)",
+        crate::prompt::file_editing::longest_instruction(),
     )
 }
 

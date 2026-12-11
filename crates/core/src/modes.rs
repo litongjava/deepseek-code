@@ -150,10 +150,21 @@ impl ModeConfig {
     /// prompt names tools that such a mode leaves out.
     pub fn tool_guidance(&self) -> Option<String> {
         let tools = self.tools.selected_items()?;
-        let list = if tools.is_empty() {
+        // FileEdit can expand to different concrete tools for each session.
+        let mut names: Vec<_> = tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                *name != "FileEdit" && !crate::services::customization::is_file_edit_member(name)
+            })
+            .collect();
+        if names.len() != tools.len() {
+            names.push("file editing (only the tools offered with this request)");
+        }
+        let list = if names.is_empty() {
             "none".to_owned()
         } else {
-            tools.join(", ")
+            names.join(", ")
         };
         Some(format!(
             "# Tools in this mode\nThe user chose the `{}` mode, which limits the built-in tools to: {list}. Instructions elsewhere that name any other built-in tool do not apply. Do the same work with the tools you have; for example, read, search and edit files through Bash when no dedicated tool is available.",
@@ -909,7 +920,7 @@ mod tests {
         assert!(edited
             .tool_guidance()
             .unwrap()
-            .contains("Bash, Edit, Grep, Read"));
+            .contains("Bash, Grep, Read, file editing (only the tools offered with this request)"));
         // A session worktree of the repository keeps its mode.
         let worktree = workspace.join(".git/desktop-worktrees/task");
         std::fs::create_dir_all(&worktree).unwrap();

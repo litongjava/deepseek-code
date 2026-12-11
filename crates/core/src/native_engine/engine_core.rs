@@ -1448,13 +1448,13 @@ impl QueryEngine {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
-        request.system_prompt = Some(crate::prompt::compose_customized(
+        let (system, file_editing_slot) = crate::prompt::compose_request_template(
             Some(&additional),
-            prompt_profile,
             &customization.system_prompt,
             &memory,
             &crate::prompt::runtime_assistant_name(&plugin_context.paths.data_dir),
-        ));
+        );
+        request.system_prompt = Some(system);
         let snapshot_root = plugin_context.paths.data_dir.clone();
         let snapshot_session = conv_id.clone();
         let snapshot_workspace = workspace.clone();
@@ -2292,6 +2292,7 @@ impl QueryEngine {
             self.resource_monitor.clone()
         });
         executor.compaction_gate = compaction_gate;
+        executor.file_editing_slot = file_editing_slot;
 
         if let Some(memory) = file_memory {
             executor = executor.with_file_memory(memory);

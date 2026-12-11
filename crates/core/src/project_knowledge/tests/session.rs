@@ -85,10 +85,10 @@ fn lead_in_names_only_offered_editors_and_fits_the_byte_budget() {
         (
             "pair",
             vec!["Write", "Edit"],
-            "use Write (new file) and Edit (existing file)",
+            "use Write to create and Read, then Edit to update",
         ),
-        ("write", vec!["Write"], "use Write for a new file"),
-        ("edit", vec!["Edit"], "use Edit for an existing file"),
+        ("write", vec!["Write"], "use Write to create"),
+        ("edit", vec!["Edit"], "Read, then Edit to update"),
         ("read", vec!["Read"], "report the needed change"),
     ] {
         let t = || prepare(root.path(), id, Some(ws.path()), true, true);

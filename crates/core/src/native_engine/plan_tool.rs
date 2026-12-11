@@ -209,7 +209,7 @@ impl ToolLoopExecutor {
             )?;
             return Ok(
                 json!({"mode":"plan","planFilePath":path,"plan":plans::read(&root,&session)?,
-                "message":"Planning enabled. Write/edit only planFilePath with Write or Edit, then call ExitPlanMode to request approval. Do not modify project files."}),
+                "message":"Planning enabled. Save the plan only at planFilePath, then call ExitPlanMode to request approval. Do not modify project files."}),
             );
         }
         anyhow::ensure!(

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+pub(crate) mod file_editing;
 pub(crate) mod knowledge;
 
 const SELF_HOSTED_IDENTITY_BLOCK: &str = r#"<identity>
@@ -41,7 +42,6 @@ const SCOPE_GUIDANCE: [&str; 5] = [
     include_str!("session-memory.md"),
     include_str!("profile-memory.md"),
 ];
-const CODE_BEHAVIOR: &str = include_str!("code.md");
 const SUBAGENT_GUIDANCE: &str = include_str!("subagent.md");
 
 pub mod code;
@@ -831,11 +831,24 @@ pub fn compose_customized(
     memory: &MemoryConfig,
     name: &str,
 ) -> String {
+    compose_request_template(custom_prompt, user, memory, name).0
+}
+
+pub(crate) fn compose_request_template(
+    custom_prompt: Option<&str>,
+    user: &crate::services::customization::SystemPrompt,
+    memory: &MemoryConfig,
+    name: &str,
+) -> (String, Option<file_editing::Slot>) {
     use crate::services::customization::PromptMode;
     let text = user.text.trim();
-    let mut sections = match user.mode {
-        PromptMode::Replace if !text.is_empty() => vec![text.to_owned()],
-        _ => static_sections(memory, name),
+    let (mut sections, slot) = match user.mode {
+        PromptMode::Replace if !text.is_empty() => (vec![text.to_owned()], None),
+        _ => {
+            let sections = static_sections(memory, name);
+            let slot = file_editing::Slot::after_identity(&sections[0]);
+            (sections, Some(slot))
+        }
     };
     if user.mode == PromptMode::Append && !text.is_empty() {
         sections.push(text.to_owned());
@@ -843,7 +856,7 @@ pub fn compose_customized(
     if let Some(custom) = custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("<additional_instructions>\n{custom}\n</additional_instructions>"));
     }
-    sections.join("\n\n")
+    (sections.join("\n\n"), slot)
 }
 
 /// Static sections come first and never vary within a session, so providers can
@@ -874,7 +887,7 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
     }
     vec![
         format!("{IDENTITY_PREFIX}{name}{IDENTITY_SUFFIX}"),
-        CODE_BEHAVIOR.trim().into(),
+        file_editing::preview(),
         BEHAVIOR.trim().into(),
         guidance.join("\n\n"),
     ]
@@ -1257,10 +1270,13 @@ pub fn cache_blocks(system: &str) -> Option<Vec<(String, bool)>> {
         return None;
     }
     let mut blocks = vec![(identity.to_owned(), true)];
-    for section in [CODE_BEHAVIOR.trim(), BEHAVIOR.trim()] {
-        rest = rest.strip_prefix(section)?.strip_prefix("\n\n")?;
-        blocks.push((section.to_owned(), true));
-    }
+    let after_code = file_editing::strip_code(rest)?;
+    blocks.push((rest[..rest.len() - after_code.len()].to_owned(), true));
+    rest = after_code
+        .strip_prefix("\n\n")?
+        .strip_prefix(BEHAVIOR.trim())?
+        .strip_prefix("\n\n")?;
+    blocks.push((BEHAVIOR.trim().into(), true));
     // Common and scoped guidance share a breakpoint regardless of scope count.
     let guidance = rest;
     rest = rest.strip_prefix(MEMORY_GUIDANCE.trim())?;
