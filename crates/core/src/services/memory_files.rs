@@ -938,6 +938,10 @@ impl FileMemory {
             let (patch, path) = profile_patch(input)?;
             let mut inputs = PatchInputs::new();
             if let Some(bytes) = before {
+                ensure!(
+                    !matches!(patch.operations.as_slice(), [PatchOperation::Add { .. }]),
+                    "Profile file already exists; use Update File"
+                );
                 inputs.insert(path, bytes);
             }
             match plan_patch(&patch, &inputs)?.changes.pop() {
