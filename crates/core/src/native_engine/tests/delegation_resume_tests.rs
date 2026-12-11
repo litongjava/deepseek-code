@@ -599,6 +599,61 @@ async fn memory_maintenance_child_obeys_agent_denial_and_has_no_tools() {
 }
 
 #[tokio::test]
+async fn maintain_memory_runs_in_background_without_blocking_or_foreground_events() {
+    use crate::permissions::PermissionMode;
+    use crate::services::memory_files::FileMemory;
+    use crate::services::memory_maintenance::LIMIT;
+    use std::time::Duration;
+
+    let (_temp, context, _store, parent, cwd) = fixture();
+    let (url, api, server) = endpoint().await;
+    api.block.store(true, Ordering::SeqCst);
+    let registry: OwnedChildren = Default::default();
+    let permissions = crate::runtime::default_permissions();
+    permissions.set_mode(PermissionMode::BypassPermissions);
+
+    let memory = FileMemory::session(&context, &parent).unwrap();
+    std::fs::create_dir_all(&memory.directory).unwrap();
+    for index in 0..=LIMIT {
+        let filename = format!("entry-{index:03}.md");
+        std::fs::write(
+            memory.directory.join(&filename),
+            format!("---\nname: entry-{index:03}\ndescription: desc {index}\nmetadata:\n  type: user\n---\nbody {index}\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(memory.overflow_scopes().unwrap().len(), 1);
+    let lease = context.db.executor_history(&parent).unwrap().execution_lease().unwrap().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let mut executor = owner(&context, &parent, &cwd, &url, registry)
+        .with_permission_manager(permissions)
+        .with_file_memory(memory);
+    executor.execution_lease = Some(Arc::new(lease));
+    executor.event_tx = tx;
+
+    // Even while the mock LLM endpoint is blocked, maintain_memory returns immediately.
+    tokio::time::timeout(Duration::from_secs(2), executor.maintain_memory())
+        .await
+        .expect("maintain_memory must not block on the model request")
+        .unwrap();
+
+    // The background review must reach the mock endpoint without emitting any
+    // foreground AgentProgress event on the parent turn's channel.
+    tokio::time::timeout(Duration::from_secs(5), api.started.notified())
+        .await
+        .expect("background memory-review request did not start");
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, EngineEvent::AgentProgress { .. }),
+            "background memory-review must not emit foreground AgentProgress: {event:?}"
+        );
+    }
+
+    api.release.notify_one();
+    server.abort();
+}
+
+#[tokio::test]
 async fn launch_rule_changes_block_retained_child_resume_without_consuming_its_inbox() {
     use crate::permissions::{
         rules::PermissionAction, PermissionContext, PermissionMode, PermissionResult,

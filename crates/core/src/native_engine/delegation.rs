@@ -310,6 +310,161 @@ struct PreparedChild {
     model: String,
 }
 
+pub(super) struct PreparedMemoryReview {
+    prepared: PreparedChild,
+    invocation: Option<crate::native_engine::child_session::InvocationGuard>,
+    parent_id: String,
+    cleanup_root: Option<std::path::PathBuf>,
+}
+
+/// Executes a prepared memory-review child without borrowing the parent
+/// `ToolLoopExecutor`, allowing `maintain_memory` to run it in a detached
+/// background task after the main turn finishes.
+pub(super) fn run_memory_review_child(
+    mut review: PreparedMemoryReview,
+    event_tx: tokio::sync::mpsc::Sender<EngineEvent>,
+) -> futures::future::BoxFuture<'static, Result<Value>> {
+    Box::pin(async move {
+        let PreparedChild {
+            context,
+            id,
+            agent_type,
+            mut child,
+            receiver,
+            ..
+        } = review.prepared;
+        let parent_id = review.parent_id;
+        let cleanup_root = review.cleanup_root;
+        let result = async {
+            let launch_provider = child.provider.clone();
+            launch_provider.ensure_current()?;
+            let _binding = owned_binding(&context, &parent_id, &id, &child.workspace_cwd)?;
+            if child.execution_lease.is_none() {
+                child.execution_lease = context
+                    .db
+                    .executor_history(&id)?
+                    .execution_lease()?
+                    .map(std::sync::Arc::new);
+            }
+            let state = ChildState {
+                history: context.db.executor_history(&id)?,
+                event_tx: event_tx.clone(),
+                value: json!({
+                    "session_id": id,
+                    "parent_session_id": parent_id,
+                    "agent_type": agent_type,
+                    "status": "running",
+                    "started_at": chrono::Utc::now().to_rfc3339()
+                }),
+                request_id: String::new(),
+                request_base: Default::default(),
+                streamed_bytes: 0,
+            };
+            state.history.save_child_state(&state.value)?;
+            let _ = event_tx.send(state.progress("started", None)).await;
+            let mut transcript = child_transcript::ChildTranscript::new(state, receiver, true)?;
+            child.parent_message_id = Some(transcript.assistant_id.clone());
+            let child_id = id.clone();
+            let mut execution = tokio::task::JoinSet::new();
+            execution.spawn(crate::foreground::inherit(async move {
+                let mut cleanup = ChildSessionTasks::new(cleanup_root, child_id);
+                let result = child.execute().await;
+                let stop = cleanup.stop().await;
+                (result, stop)
+            }));
+            let joined = loop {
+                tokio::select! {
+                    biased;
+                    Some(event) = transcript.receiver.recv() => {
+                        transcript
+                            .process(event)
+                            .await
+                            .map_err(|error| annotate(error, BACKGROUND_TASKS_REQUESTED))?;
+                    }
+                    result = execution.join_next() => {
+                        break result.context("Child execution task missing")?;
+                    }
+                }
+            };
+            let (result, stop) = match joined {
+                Ok(value) => value,
+                Err(error) => {
+                    anyhow::bail!(
+                        "Child execution task failed: {error}\n{}",
+                        BACKGROUND_TASKS_REQUESTED
+                    )
+                }
+            };
+            let summary = stop_summary(&stop);
+            if let Err(error) = transcript.drain().await {
+                return Err(annotate(error, &summary));
+            }
+            match result {
+                Ok((mut text, reason)) => {
+                    text = with_summary(text, &summary);
+                    transcript
+                        .finish_text(&text)
+                        .map_err(|error| annotate(error, &summary))?;
+                    transcript.state.value["preview"] = json!(text
+                        .chars()
+                        .rev()
+                        .take(8000)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>());
+                    let failed = matches!(
+                        reason.as_deref(),
+                        Some(
+                            "stream_error"
+                                | "error"
+                                | "interrupted"
+                                | "failed"
+                                | "cancelled"
+                                | "max_iterations"
+                                | "max_tokens"
+                                | "length"
+                                | "incomplete"
+                        )
+                    );
+                    let status = if failed { "failed" } else { "completed" };
+                    transcript.state.value["status"] = json!(status);
+                    let _ = event_tx.send(transcript.state.progress(status, None)).await;
+                    if failed {
+                        anyhow::bail!(
+                            "{}",
+                            with_summary(
+                                format!(
+                                    "Child session {id} did not complete: {}",
+                                    reason.unwrap_or_default()
+                                ),
+                                &summary
+                            )
+                        );
+                    }
+                    Ok(json!({
+                        "session_id": id,
+                        "status": "completed",
+                        "result": text,
+                        "web_evidence": &transcript.web_evidence,
+                        "resume_available": false
+                    }))
+                }
+                Err(error) => {
+                    transcript.state.value["status"] = json!("failed");
+                    let _ = event_tx.send(transcript.state.progress("failed", None)).await;
+                    Err(annotate(error, &summary))
+                }
+            }
+        }
+        .await;
+        if let Some(invocation) = &mut review.invocation {
+            invocation.finish(&result)?;
+        }
+        result
+    })
+}
+
 /// Marks a teammate idle when its child finishes, or stopped when the leader
 /// future is cancelled or dropped.
 struct MemberGuard {
@@ -669,39 +824,69 @@ impl ToolLoopExecutor {
         )
     }
 
-    /// Host-scheduled review: no tools, no user-overridable agent/provider, one request.
-    pub(super) async fn memory_review_child(&self, input: &Value, schema: Value) -> Result<Value> {
-        ensure!(self.permission_manager.is_some() && !self.read_only_shell && !self.memory_read_only(), "Memory review requires a writable owner with an active permission manager");
+    /// Prepares a host-scheduled memory review child (no tools, one request)
+    /// without running it yet, so callers can execute it either inline (tests)
+    /// or in a detached background task without blocking the parent turn.
+    pub(super) async fn prepare_memory_review_child(
+        &self,
+        input: &Value,
+        schema: Value,
+        mode: &str,
+    ) -> Result<PreparedMemoryReview> {
+        ensure!(
+            self.permission_manager.is_some() && !self.read_only_shell && !self.memory_read_only(),
+            "Memory review requires a writable owner with an active permission manager"
+        );
+        let parent_id = self
+            .conv_id
+            .clone()
+            .context("Missing memory review owner")?;
         let id = uuid::Uuid::new_v4().to_string();
         if let Some(hooks) = &self.hooks {
-            let pre = hooks.run(
-                crate::services::tool_hooks::HookEvent::PreToolUse,
-                self.conv_id.as_deref().context("Missing memory review owner")?,
-                json!({"tool_name":"Agent", "tool_input":input, "tool_use_id":id}),
-            ).await?;
+            let pre = hooks
+                .run(
+                    crate::services::tool_hooks::HookEvent::PreToolUse,
+                    &parent_id,
+                    json!({"tool_name":"Agent", "tool_input":input, "tool_use_id":id}),
+                )
+                .await?;
             // No interactive approval or hook rewrites for a host-owned job.
-            ensure!(!pre.blocked && !pre.ask_permission && pre.updated_input.as_ref().is_none_or(|v| v == input),
-                "Memory review delegation was not admitted by its hook");
+            ensure!(
+                !pre.blocked
+                    && !pre.ask_permission
+                    && pre.updated_input.as_ref().is_none_or(|v| v == input),
+                "Memory review delegation was not admitted by its hook"
+            );
         }
         ensure!(
-            self.permission_hard_denial("Agent", input).is_none() && matches!(
-                self.check_permission("Agent", input, &id).await,
-                crate::permissions::PermissionResult::Granted
-            ),
+            self.permission_hard_denial("Agent", input).is_none()
+                && matches!(
+                    self.check_permission("Agent", input, &id).await,
+                    crate::permissions::PermissionResult::Granted
+                ),
             "Memory review delegation is not authorized"
         );
-        let prepared = Box::pin(self.prepare_child(input, Some(schema), Some(vec![]), None, true)).await?;
-        let mut invocation = self.record_child_invocation(
-            &prepared.context, &prepared.id, input, Some(&id), "foreground",
-        )?;
-        let result = self.run_owned_child(
-            prepared.context, prepared.id, prepared.agent_type, prepared.child,
-            prepared.receiver, prepared.policy,
-        ).await;
-        if let Some(invocation) = &mut invocation {
-            invocation.finish(&result)?;
-        }
-        result
+        let prepared =
+            Box::pin(self.prepare_child(input, Some(schema), Some(vec![]), None, true)).await?;
+        let invocation =
+            self.record_child_invocation(&prepared.context, &prepared.id, input, Some(&id), mode)?;
+        let cleanup_root = self
+            .search_config_path
+            .as_deref()
+            .and_then(crate::data_layout::data_root_of)
+            .map(std::path::Path::to_path_buf);
+        Ok(PreparedMemoryReview {
+            prepared,
+            invocation,
+            parent_id,
+            cleanup_root,
+        })
+    }
+
+    /// Host-scheduled review: no tools, no user-overridable agent/provider, one request.
+    pub(super) async fn memory_review_child(&self, input: &Value, schema: Value) -> Result<Value> {
+        let review = Box::pin(self.prepare_memory_review_child(input, schema, "foreground")).await?;
+        run_memory_review_child(review, self.event_tx.clone()).await
     }
 
     /// Workflow children inherit authority and may only narrow their tool set.
@@ -1030,7 +1215,10 @@ impl ToolLoopExecutor {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut skills = crate::services::plugins::skill_commands(context)?;
+        let mut skills = crate::services::plugins::skill_commands_for_workspace(
+            context,
+            Some(&workspace),
+        )?;
         skills.extend(crate::skills::discovery::discover(root, &workspace)?);
         let lines = skills
             .values()

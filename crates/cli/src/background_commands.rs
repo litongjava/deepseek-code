@@ -1427,8 +1427,28 @@ pub(crate) fn next_idle_input(session: &Session) -> Result<Option<deepseek_code_
     Ok(item)
 }
 
-/// Starts a turn for task notifications waiting at an idle prompt; the
-/// model reads them as the reference CLI's background command updates.
+#[derive(Debug, PartialEq, Eq)]
+enum WakeDisplay {
+    NotificationHeader(String),
+    UserPrompt(String),
+}
+
+fn wake_display(content: &serde_json::Value) -> Option<WakeDisplay> {
+    let prompt = deepseek_code_core::db::message_repo::prepare_user_message(content)
+        .map(|(text, _)| text)
+        .ok()
+        .or_else(|| content.as_str().map(ToOwned::to_owned))?;
+    if let Some(header) = wake_header(&prompt) {
+        return Some(WakeDisplay::NotificationHeader(header));
+    }
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    Some(WakeDisplay::UserPrompt(prompt))
+}
+
+/// Starts a turn for task notifications or unread queued prompts waiting at an
+/// idle prompt; the model reads them as the next turn.
 pub(crate) async fn wake_for_notifications(cli: &crate::args::Cli, session: &mut Session, input: &mut Option<crate::terminal::input::TerminalInput>) -> Result<bool> {
     let Some(item) = next_idle_input(session)? else { return Ok(false); };
     // Another process may own the session even when this terminal was not
@@ -1440,8 +1460,14 @@ pub(crate) async fn wake_for_notifications(cli: &crate::args::Cli, session: &mut
         // Release any previous turn's handoff cursor position so the resumed
         // turn paints its status bar cleanly instead of misaligning on ConPTY.
         crate::terminal::release_handoff();
-        if let Some(header) = item.content.as_str().and_then(wake_header) {
-            let _ = crate::terminal::print_recorded(&format!("\n{header}"));
+        match wake_display(&item.content) {
+            Some(WakeDisplay::NotificationHeader(header)) => {
+                let _ = crate::terminal::print_recorded(&format!("\n{header}"));
+            }
+            Some(WakeDisplay::UserPrompt(prompt)) => {
+                let _ = crate::terminal::print_recorded_prompt(&prompt);
+            }
+            None => {}
         }
     }
     session.dispatch_input(cli,item,input).await?;
@@ -2443,5 +2469,27 @@ mod live_agent_tail_tests {
             Some("↳ Background command \"Assemble APK\" failed (exit code 1)")
         );
         assert_eq!(super::wake_header("regular user prompt"), None);
+    }
+
+    #[test]
+    fn wake_display_echoes_queued_user_prompts_and_keeps_notification_headers() {
+        let raw = "<task-notification>\n<task-id>abc</task-id>\n<output-file>/tmp/out</output-file>\n<status>completed</status>\n<summary>Background command done</summary>\n</task-notification>";
+        assert_eq!(
+            super::wake_display(&serde_json::json!(raw)),
+            Some(super::WakeDisplay::NotificationHeader(
+                "↳ Background command done".into()
+            ))
+        );
+        assert_eq!(
+            super::wake_display(&serde_json::json!("你看到的skill 有哪些地方需要更新吗?")),
+            Some(super::WakeDisplay::UserPrompt(
+                "你看到的skill 有哪些地方需要更新吗?".into()
+            ))
+        );
+        assert_eq!(
+            super::wake_display(&serde_json::json!([{"type": "text", "text": "follow-up with image"}])),
+            Some(super::WakeDisplay::UserPrompt("follow-up with image".into()))
+        );
+        assert_eq!(super::wake_display(&serde_json::json!("   ")), None);
     }
 }

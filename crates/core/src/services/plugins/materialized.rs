@@ -108,25 +108,19 @@ pub(super) fn materialize(
 pub fn skill_commands(
     context: &ServiceContext<impl PluginCatalog>,
 ) -> Result<BTreeMap<String, crate::skills::discovery::SkillCommand>> {
-    let mut skills = BTreeMap::new();
-    for installed in list(context)?.into_iter().filter(|p| p.enabled) {
-        let bundle = enabled_bundle(context, &installed.id)?;
-        if bundle.skill_paths.is_empty() && bundle.command_paths.is_empty() {
-            continue;
-        }
-        let root = materialize(context, &bundle)?;
-        skills.extend(crate::skills::discovery::discover_plugin(
-            &root,
-            &bundle.id,
-            &bundle.skill_paths,
-            &bundle.command_paths,
-        )?);
-    }
+    skill_commands_for_workspace(context, None)
+}
+
+pub fn skill_commands_for_workspace(
+    context: &ServiceContext<impl PluginCatalog>,
+    workspace: Option<&Path>,
+) -> Result<BTreeMap<String, crate::skills::discovery::SkillCommand>> {
+    let mut skills = all_skill_commands(context)?;
     crate::skills::states::apply_in_for_mode(
         &mut skills,
         &crate::skills::states::load(&context.paths.data_dir),
         None,
-        &crate::modes::active_mode(&context.paths.data_dir),
+        &crate::modes::active_mode_for_workspace(&context.paths.data_dir, workspace),
     );
     Ok(skills)
 }
