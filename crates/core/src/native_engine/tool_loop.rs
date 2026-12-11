@@ -57,6 +57,7 @@ mod todo_reminder;
 mod turn;
 mod web_fetch_batch;
 mod web_page;
+mod web_search_batch;
 
 use builtins::*;
 use calls::*;

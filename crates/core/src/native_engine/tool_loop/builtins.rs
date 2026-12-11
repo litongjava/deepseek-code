@@ -275,6 +275,22 @@ pub(super) async fn execute_builtin_tool(
         }
         return Ok(result);
     }
+    if input.get("queries").is_some() {
+        return web_search_batch::run(input, |single| {
+            search_one(single, provider, event_tx, search_config_path, options.clone())
+        })
+        .await;
+    }
+    search_one(input, provider, event_tx, search_config_path, options).await
+}
+
+async fn search_one(
+    input: Value,
+    provider: &ResolvedProvider,
+    event_tx: &mpsc::Sender<EngineEvent>,
+    search_config_path: Option<&std::path::Path>,
+    options: super::super::request_options::RequestOptions,
+) -> Result<Value> {
     let domains = input.clone();
     let filter = |result: Result<Value>| {
         result.map(|mut value| {

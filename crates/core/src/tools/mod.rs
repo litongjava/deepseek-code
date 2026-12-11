@@ -343,15 +343,16 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Search the web with the provider native search, or its public adapter when configured".into()),
             name: "WebSearch".to_string(),
-            description: "Use the provider's native web search, or its public adapter when configured. Each call returns at most eight results with a title, URL and snippet. allowed_domains keeps matching hosts and blocked_domains drops them; both include subdomains. The query must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, the call fails with a settings error; do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
+            description: "Use the provider's native web search, or its public adapter when configured. Pass query, or up to five queries together: {\"queries\":[\"Rust release notes\",\"Cargo release notes\"]}. Each query returns at most eight results with a title, URL and snippet. A batch groups results in query order, lists each shared URL under its first query, and reports how many duplicates were dropped. allowed_domains keeps matching hosts and blocked_domains drops them for every query; both include subdomains. Queries must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "description": "Search terms; non-empty and at most 2,000 characters.", "type": "string", "minLength": 2 },
+                    "queries": { "description": "Search terms in result order; use instead of query.", "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "string", "minLength": 2, "maxLength": 2000 } },
                     "allowed_domains": { "description": "Keep only results whose host matches one of these domains or a subdomain.", "type": "array", "items": { "type": "string" } },
                     "blocked_domains": { "description": "Drop results from these domains and their subdomains.", "type": "array", "items": { "type": "string" } }
                 },
-                "required": ["query"],
+                "oneOf": [{"required":["query"]}, {"required":["queries"]}],
                 "additionalProperties": false
             }),
         },

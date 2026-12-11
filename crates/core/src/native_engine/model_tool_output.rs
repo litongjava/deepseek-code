@@ -777,21 +777,37 @@ fn computer_control_model_content(output: &str) -> Option<String> {
 /// `WebSearch` model-visible plain text: keep query and result titles/URLs/snippets,
 /// dropping provider, model, response ID and usage metadata.
 fn web_search_model_content(output: &str) -> Option<String> {
-    let (prefix, json) = output
-        .strip_prefix("Error: ")
-        .map_or(("", output), |rest| ("Error: ", rest));
-    let mut stream = serde_json::Deserializer::from_str(json).into_iter::<Value>();
-    let Some(Ok(Value::Object(fields))) = stream.next() else {
-        return None;
-    };
-    let suffix = &json[stream.byte_offset()..];
+    let (prefix, fields, suffix) = split_json_object_output(output)?;
+    if let Some(groups) = fields.get("groups").and_then(Value::as_array) {
+        let mut sections = Vec::new();
+        for group in groups {
+            let query = group["query"].as_str()?;
+            let body = if let Some(error) = group["error"].as_str() {
+                format!("Error: {error}")
+            } else {
+                search_results_text(group["results"].as_array()?, None)
+            };
+            sections.push(format!("Query: {query}\n{body}"));
+        }
+        let dropped = fields.get("duplicates_dropped")?.as_u64()?;
+        sections.push(format!("Duplicate URLs dropped: {dropped}"));
+        return Some(finish_model_text(prefix, sections.join("\n\n"), suffix));
+    }
     let results = fields.get("results").and_then(Value::as_array)?;
     let query = fields
         .get("query")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let body = if results.is_empty() {
+    Some(finish_model_text(
+        prefix,
+        search_results_text(results, query),
+        suffix,
+    ))
+}
+
+fn search_results_text(results: &[Value], query: Option<&str>) -> String {
+    if results.is_empty() {
         match query {
             Some(q) => format!("No results found for \"{q}\"."),
             None => "No results found.".to_owned(),
@@ -835,11 +851,6 @@ fn web_search_model_content(output: &str) -> Option<String> {
         } else {
             lines.join("\n")
         }
-    };
-    if !prefix.is_empty() && !body.starts_with("Error") {
-        Some(format!("{prefix}{body}{suffix}"))
-    } else {
-        Some(format!("{body}{suffix}"))
     }
 }
 

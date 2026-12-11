@@ -18,6 +18,85 @@ fn search_provider(base: &str, id: &str) -> ResolvedProvider {
 }
 
 #[tokio::test]
+async fn web_search_rejects_invalid_batches_before_any_provider_request() {
+    let schema = get_tool_definitions()
+        .into_iter()
+        .find(|d| d.name == "WebSearch")
+        .unwrap()
+        .input_schema;
+    for bad in [
+        json!({"query":"one", "queries":["two"]}),
+        json!({"queries":[]}),
+        json!({"queries":vec!["term";6]}),
+        json!({"queries":[42]}),
+        json!({"queries":["ok", "x".repeat(2001)]}),
+    ] {
+        assert!(crate::structured_output::validate_result(&schema, &bad.to_string()).is_err());
+        assert!(
+            web_search_batch::run(bad, |_| async { panic!("provider must not be called") })
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_search_batches_overlap_filter_and_deduplicate_in_request_order() {
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = search_provider(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "batch",
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let barrier = barrier.clone();
+        async move {
+            let query = body["input"].to_string();
+            if query.contains("failure") { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+            // Cannot finish either response unless both requests are in flight.
+            timeout(Duration::from_secs(5), barrier.wait()).await.unwrap();
+            let name = if query.contains("first") { "first" } else { "second" };
+            Json(json!({"id":name,"status":"completed","output":[{"type":"web_search_call","status":"completed","action":{"sources":[
+                {"url":"https://docs.example/shared","title":"Shared"},
+                {"url":format!("https://docs.example/{name}"),"title":name},
+                {"url":"https://blocked.docs.example/no","title":"Blocked"},
+                {"url":"https://unrelated.test/no","title":"Outside allowlist"}
+            ]}}]})).into_response()
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (tx, _rx) = mpsc::channel(16);
+    let result = execute_builtin_tool(
+        "WebSearch",
+        json!({"queries":["first","failure","second"],
+        "allowed_domains":["docs.example"], "blocked_domains":["blocked.docs.example"]}),
+        ".",
+        &provider,
+        &tx,
+        None,
+        false,
+        Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let text = model_tool_output("WebSearch", &result.to_string());
+    let (first, rest) = text.split_once("\n\nQuery: failure\nError:").unwrap();
+    let (error, second) = rest.split_once("\n\nQuery: second\n").unwrap();
+    assert!(
+        first.starts_with("Query: first\n1. Shared")
+            && first.contains("https://docs.example/first")
+    );
+    assert!(error.contains("503"));
+    assert!(second.starts_with("1. second") && second.contains("https://docs.example/second"));
+    assert!(!text.contains("blocked.docs") && !text.contains("unrelated.test"));
+    assert_eq!(text.matches("https://docs.example/shared").count(), 1);
+    assert!(text.ends_with("Duplicate URLs dropped: 1"));
+}
+
+#[tokio::test]
 async fn parallel_searches_keep_provider_credentials_and_usage_separate() {
     use axum::{http::HeaderMap, routing::post, Json, Router};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
