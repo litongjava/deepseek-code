@@ -1595,7 +1595,9 @@ fn completion_with_a_real_pinned_non_git_target_requires_the_reviewed_bytes() {
     // 1. A user edit after the review is not silently treated as approved and
     // is never overwritten.
     std::fs::write(target_dir.join("run.txt"), "user edit after review\n").unwrap();
-    let unmet = gate_unmet(store.complete_task(&task.task_id, "complete-edited", &policy));
+    let complete =
+        |operation| retry_member_lock(|| store.complete_task(&task.task_id, operation, &policy));
+    let unmet = gate_unmet(complete("complete-edited"));
     let mismatch = unmet.iter().find_map(|item| match item {
         Unmet::NonGitManifestInvalid { reason, .. } => Some(reason.clone()),
         _ => None,
@@ -1633,7 +1635,7 @@ fn completion_with_a_real_pinned_non_git_target_requires_the_reviewed_bytes() {
             final_delivery_review(&target_dir, "non-git-older-submission"),
         )
         .unwrap();
-    let unmet = gate_unmet(store.complete_task(&task.task_id, "complete-stale", &policy));
+    let unmet = gate_unmet(complete("complete-stale"));
     assert!(
         unmet.iter().any(|item| matches!(
             item,
@@ -1660,9 +1662,7 @@ fn completion_with_a_real_pinned_non_git_target_requires_the_reviewed_bytes() {
             final_delivery_review(&target_dir, &submission.artifact_id),
         )
         .unwrap();
-    let completed = store
-        .complete_task(&task.task_id, "complete-valid", &policy)
-        .unwrap();
+    let completed = complete("complete-valid").unwrap();
     assert_eq!(completed.status, Status::Completed);
     assert_eq!(completed.phase, Phase::Finalizing);
     assert_eq!(
