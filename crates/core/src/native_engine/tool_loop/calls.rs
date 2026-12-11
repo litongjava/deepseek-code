@@ -414,8 +414,9 @@ impl ToolLoopExecutor {
     /// Whether a call only reads, so it may run alongside neighbouring calls.
     pub(super) fn is_concurrency_safe(&self, name: &str, input: &Value) -> bool {
         match name {
-            // An HTTP call may prompt after its HTTPS upgrade attempt.
-            "WebFetch" => !is_http_fetch_input(input),
+            // A batch can ask between entries (including HTTPS domain rules).
+            // Isolate such calls; approved pages still overlap internally.
+            "WebFetch" => !is_http_fetch_input(input) && !self.batch_may_prompt(input),
             "Read" | "Glob" | "Grep" | "ListDir" | "WebSearch" | "ToolLoad" => true,
             "Codex" | "ClaudeCode" | "DeepSeekCode" => {
                 input["mode"].as_str().is_none_or(|mode| mode == "read-only")

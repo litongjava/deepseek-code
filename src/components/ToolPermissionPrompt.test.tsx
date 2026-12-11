@@ -28,6 +28,20 @@ describe('tool permission prompt', () => {
       expect(cancel).not.toHaveBeenCalled();
     }
   });
+  it('routes consecutive URL approvals for one tool use to their own requests', async () => {
+    const first = vi.fn().mockResolvedValue(undefined);
+    const next = vi.fn().mockResolvedValue(undefined);
+    const view = render(<ToolPermissionPrompt request={http} onRespond={first} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled());
+    const url = `${http.input.origin}/second`;
+    view.rerender(<ToolPermissionPrompt request={{ ...http, request_id: 'second', input: { ...http.input, url } }} onRespond={next} />);
+    expect(screen.getByText(`Requested URL: ${url}`)).toBeVisible();
+    expect(screen.queryByText(`Requested URL: ${http.input.url}`)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    await waitFor(() => expect(next.mock.calls).toEqual([['deny']]));
+    expect(first.mock.calls).toEqual([['http_once']]);
+  });
   it('does not warn about private access or an upgrade error for public HTTP without a reason', () => {
     render(<ToolPermissionPrompt request={{ ...http, input: { origin: 'http://example.com', url: 'http://example.com/', local: false } }} onRespond={vi.fn()} />);
     expect(screen.queryByText(/local or private network|HTTPS upgrade failed/)).toBeNull();

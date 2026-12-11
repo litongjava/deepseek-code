@@ -55,6 +55,7 @@ mod shell_cwd;
 mod streaming;
 mod todo_reminder;
 mod turn;
+mod web_fetch_batch;
 mod web_page;
 
 use builtins::*;

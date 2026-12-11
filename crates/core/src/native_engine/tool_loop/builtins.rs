@@ -197,6 +197,7 @@ pub(super) async fn execute_builtin_tool(
             Some(event_tx.clone()),
             None,
             options.clone(),
+            false,
         ))
         .await;
     }
@@ -460,6 +461,15 @@ impl ToolLoopExecutor {
         input: &Value,
         approved: Option<(&str, bool)>,
     ) -> Result<Value> {
+        self.fetch_page_attempt(input, approved, false).await
+    }
+
+    pub(super) async fn fetch_page_attempt(
+        &self,
+        input: &Value,
+        approved: Option<(&str, bool)>,
+        answer_short_pages: bool,
+    ) -> Result<Value> {
         let proxy = configured_web_fetch_proxy(self.search_config_path.as_deref());
         let settings = configured_web_fetch_settings(self.search_config_path.as_deref());
         let data_root = self
@@ -480,6 +490,7 @@ impl ToolLoopExecutor {
                 Some(self.event_tx.clone()),
                 approved,
                 self.openai_client.request_options.clone(),
+                answer_short_pages,
             ))
             .await;
         }
@@ -524,6 +535,11 @@ impl ToolLoopExecutor {
                 let context = crate::services::session_messages::context(root)?;
                 crate::native_engine::child_session::check_delegated_memory(&context, parent)?;
             }
+        }
+        if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
+            return self
+                .run_web_fetch_batch(tool_input, tool_use_id.unwrap_or_default(), cwd)
+                .await;
         }
         if tool_name == "WebFetch" && is_http_fetch_input(tool_input) {
             return crate::tools::path_scope::with_permissions(

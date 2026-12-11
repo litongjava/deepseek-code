@@ -65,6 +65,11 @@ impl ToolLoopExecutor {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
         }
+        // A batch has no single host for domain rules or dontAsk to evaluate.
+        // Its builtin checks all hard gates and permissions on each single input.
+        if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
+            return CallStep::Builtin(tool_input.clone(), false);
+        }
         // Hard denials are enforced before any permission prompt. A pending
         // Super Agent plan approval, a Router edit, or an agent tool allowlist
         // must not become a user-confirmable prompt that could authorize it.

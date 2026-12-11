@@ -95,7 +95,7 @@ pub(crate) mod shell_input;
 mod shell_tool_description;
 mod web;
 pub(crate) mod web_playwright;
-pub(crate) use web::{execute_approved_http_fetch_async, validate_plaintext_http_input, HttpFallbackRequired};
+pub(crate) use web::{execute_approved_http_fetch_async, http_url, validate_plaintext_http_input, HttpFallbackRequired};
 pub use provider_search::search as search_provider;
 
 /// The SSH password prompt alone, for hosts without the managed-PTY roles.
@@ -324,16 +324,19 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Read a web page and answer a prompt from it with the session model".into()),
             name: "WebFetch".to_string(),
-            description: "Read a web page or PDF and answer prompt from it with the session's model. The result is that answer, not the page markup or the raw response body. http(s) only; public HTTP tries HTTPS first. Plaintext HTTP requires a separate user grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local and private HTTPS addresses need approval unless the session is in bypass mode. Public redirects are followed automatically, but a public page is never allowed to redirect to a local or private address. HTML becomes readable text, PDFs are extracted to text (with automatic OCR for scanned pages when available), and text, JSON, XML and JavaScript are read as-is. Cleaned text of 20,000 characters or fewer is returned directly; only longer text is summarized by the model from prompt, and a summary that exceeds its output limit falls back to the first 20,000 characters of the page text. Eligible public HTTPS pages fall back through configured external readers (Jina Reader by default) and, when `fetch-playwright` is enabled (default on, toggle via `/config fetch-playwright on|off`), a shared local headless Chrome instance driven by Playwright. HTTP requests are never sent to external readers or Playwright. Downloads stop at 2 MiB (20 MiB for PDF), answers cover up to 50,000 characters from offset, and next_offset continues a truncated page; eligible HTTPS downloads are reused for fifteen minutes. When you need the exact response body, such as from a local JSON endpoint, run curl or a similar command through Bash instead.".to_string(),
+            description: "Read a web page or PDF, or ask one question of up to ten distinct pages: {\"urls\":[\"https://docs.rs/\",\"https://rust-lang.org/\"],\"prompt\":\"Who is this for?\"}. With urls, resolve permissions one URL at a time before fetching; answers, errors and denials appear in request order and share the output budget. Use url (not urls) with offset to continue one page. HTTP(S) only. A single public HTTP URL without a grant tries HTTPS first; a batch reviews plaintext access up front. Plaintext requires its own grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local/private HTTPS needs approval outside bypass. Public redirects cannot reach private destinations. HTML and PDFs (with OCR when available) become readable text. With url, text up to 20,000 characters is returned directly; longer pages use the session model. With urls, the model answers each readable page separately. Eligible HTTPS downloads use configured external readers, then optional Playwright, and are cached for fifteen minutes; HTTP never goes to external readers or Playwright. Downloads stop at 2 MiB (20 MiB for PDF); each read covers up to 50,000 characters. For exact response bodies use curl through Bash.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "url": { "description": "Page address to fetch; http(s) only.", "type": "string", "format": "uri" },
+                    "urls": { "description": "Distinct page addresses, in result order; cannot be combined with url or offset.", "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true, "items": { "type": "string", "format": "uri" } },
                     "prompt": { "description": "Question for the session's model to answer from the page text.", "type": "string" },
                     "offset": { "description": "Zero-based character position to begin at; pass next_offset from a truncated result.", "type": "integer", "minimum": 0 },
                     "pages": { "description": "Optional page range for PDF documents (e.g. \"1-5\" or \"11-20\").", "type": "string" }
                 },
-                "required": ["url", "prompt"],
+                "required": ["prompt"],
+                "oneOf": [{"required":["url"]}, {"required":["urls"]}],
+                "not": {"required":["urls", "offset"]},
                 "additionalProperties": false
             }),
         },
@@ -2978,6 +2981,7 @@ pub fn filter_search_domains(result: &mut serde_json::Value, input: &serde_json:
 
 /// The model's WebFetch: the URL policy applies before any request is made.
 fn model_fetch_input(mut input: serde_json::Value) -> Result<(serde_json::Value, bool)> {
+    anyhow::ensure!(input.get("urls").is_none(), "WebFetch urls requires per-URL approval in a conversation; do not combine url and urls");
     let url = input["url"]
         .as_str()
         .ok_or_else(|| anyhow!("url required"))?;

@@ -51,10 +51,16 @@ static OFF_REFUSED: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 pub(super) fn is_http_fetch_input(input: &Value) -> bool {
-    input["url"]
-        .as_str()
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .is_some_and(|url| url.scheme() == "http")
+    let http = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|s| reqwest::Url::parse(s).ok())
+            .is_some_and(|url| url.scheme() == "http")
+    };
+    http(&input["url"])
+        || input["urls"]
+            .as_array()
+            .is_some_and(|urls| urls.iter().any(http))
 }
 
 pub(super) async fn fetch_web_page(
@@ -91,11 +97,13 @@ pub(super) async fn web_fetch_with_prompt(
     event_tx: Option<mpsc::Sender<EngineEvent>>,
     approved: Option<(&str, bool)>,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     let prompt = input["prompt"].as_str().unwrap_or_default().to_owned();
     input["max_chars"] = json!(50_000);
     let page = fetch_web_page(input, proxy, settings, data_root, event_tx, approved).await?;
-    let mut result = deliver_web_page(&page, &prompt, provider, options).await?;
+    let mut result =
+        deliver_web_page(&page, &prompt, provider, options, answer_short_pages).await?;
     for key in ["transport", "warning"] {
         if let Some(value) = page.get(key) {
             result[key] = value.clone();
@@ -109,6 +117,7 @@ async fn deliver_web_page(
     prompt: &str,
     provider: &ResolvedProvider,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     // A redirect result carries no page body; let the model follow it.
     if page["redirect_url"].is_string() {
@@ -140,7 +149,9 @@ async fn deliver_web_page(
         }
         return Ok(result);
     }
-    if content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS {
+    if content.is_empty()
+        || (!answer_short_pages && content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS)
+    {
         let mut result = json!({
             "url": page["url"],
             "title": page["title"],
@@ -343,6 +354,7 @@ mod web_fetch_with_prompt_tests {
             None,
             url.starts_with("http://").then_some((url, true)),
             crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
         );
         crate::tools::path_scope::approved_auto_call("WebFetch", &input, ".", true, future).await
     }
@@ -545,6 +557,7 @@ mod web_fetch_with_prompt_tests {
             "summarize",
             &provider,
             crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
         )
         .await
         .unwrap();

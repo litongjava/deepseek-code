@@ -37,7 +37,7 @@ const USER_AGENT: &str = concat!(
 );
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-fn http_url(url: &str) -> Result<reqwest::Url> {
+pub(crate) fn http_url(url: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("Only HTTP(S) URLs are supported");

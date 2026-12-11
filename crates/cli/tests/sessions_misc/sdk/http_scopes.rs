@@ -9,6 +9,8 @@ const SCOPES: [&str; 4] = ["http_once", "http_session", "http_project", "http_us
 struct HttpFixture {
     origin: String,
     hits: Arc<Mutex<Vec<String>>>,
+    tool_results: Arc<Mutex<Vec<String>>>,
+    page_answers: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -20,25 +22,41 @@ impl Drop for HttpFixture {
 
 impl HttpFixture {
     async fn start() -> Self {
+        Self::with_batch(false).await
+    }
+
+    async fn with_batch(batch: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(Mutex::new(Vec::new()));
         let pages = hits.clone();
         let base = origin.clone();
         let turn = Arc::new(AtomicUsize::new(0));
+        let tool_results = Arc::new(Mutex::new(Vec::new()));
+        let results = tool_results.clone();
+        let page_answers = Arc::new(AtomicUsize::new(0));
+        let answers = page_answers.clone();
         let app = Router::new().route("/page/{id}", get(move |OriginalUri(uri): OriginalUri| {
             pages.lock().unwrap().push(uri.path().to_owned());
             async move { format!("SDK_PAGE_BODY:{}", uri.path()) }
         })).route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
             let messages = body["messages"].as_array().unwrap();
             let fetch = messages.last().unwrap()["role"] == "user" && body["stream"] == true;
+            if batch && messages.last().unwrap()["role"] == "tool" {
+                results.lock().unwrap().push(messages.last().unwrap()["content"].as_str().unwrap().to_owned());
+            }
+            let answer = if batch && body["stream"] != true {
+                answers.fetch_add(1, Ordering::SeqCst);
+                if body.to_string().contains("SDK_PAGE_BODY:/page/1") { "answer one" } else if body.to_string().contains("SDK_PAGE_BODY:/page/2") { "answer two" } else { "missing body" }
+            } else { "done" };
             let delta = if fetch {
                 let n = turn.fetch_add(1, Ordering::SeqCst) + 1;
-                json!({"tool_calls":[{"index":0,"id":"reused-fetch-id","type":"function","function":{"name":"WebFetch","arguments":json!({"url":format!("{base}/page/{n}"),"prompt":"Return the page text"}).to_string()}}]})
+                let args = if batch { json!({"urls":[format!("{base}/page/1"),format!("{base}/page/2")],"prompt":"Return the page text"}) } else { json!({"url":format!("{base}/page/{n}"),"prompt":"Return the page text"}) };
+                json!({"tool_calls":[{"index":0,"id":"reused-fetch-id","type":"function","function":{"name":"WebFetch","arguments":args.to_string()}}]})
             } else { json!({"content":"done"}) };
             async move {
                 if body["stream"] != true {
-                    return Json(json!({"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]})).into_response();
+                    return Json(json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]})).into_response();
                 }
                 let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":if fetch {"tool_calls"} else {"stop"}}]});
                 ([("content-type","text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n")).into_response()
@@ -47,7 +65,13 @@ impl HttpFixture {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self { origin, hits, task }
+        Self {
+            origin,
+            hits,
+            task,
+            tool_results,
+            page_answers,
+        }
     }
 
     fn client(&self, root: &Path, args: &[&str]) -> Client {
@@ -72,6 +96,45 @@ impl HttpFixture {
 
 fn reply(pending: &Value, decision: Value) -> Value {
     json!({"type":"control_response","response":{"subtype":"success","request_id":pending["request_id"],"response":decision}})
+}
+
+#[tokio::test]
+async fn batch_approvals_precede_both_pages_and_next_request_has_ordered_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = HttpFixture::with_batch(true).await;
+    let mut client = fixture.client(root.path(), &[]);
+    client.send(user("Read both pages")).await;
+    let mut ids = Vec::new();
+    for page in 1..=2 {
+        let pending = fixture.prompt(&mut client, page).await;
+        assert!(fixture.hits.lock().unwrap().is_empty());
+        ids.push(pending["request_id"].clone());
+        client
+            .send(reply(
+                &pending,
+                json!({"behavior":"allow","httpScope":"http_once"}),
+            ))
+            .await;
+    }
+    assert_ne!(ids[0], ids[1]);
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    let (status, extra) = client.finish().await;
+    assert!(status.success() && extra.is_empty());
+    let mut hits = fixture.hits.lock().unwrap().clone();
+    hits.sort();
+    assert_eq!(hits, ["/page/1", "/page/2"]);
+    assert_eq!(fixture.page_answers.load(Ordering::SeqCst), 2);
+    let results = fixture.tool_results.lock().unwrap();
+    assert_eq!(results.len(), 1);
+    let (first, second) = results[0]
+        .split_once(&format!("URL: {}/page/2", fixture.origin))
+        .unwrap();
+    assert!(
+        first.starts_with(&format!("URL: {}/page/1", fixture.origin))
+            && first.contains("answer one")
+    );
+    assert!(second.contains("answer two"));
 }
 
 async fn completed(client: &mut Client, page: usize, allowed: bool) -> Value {
