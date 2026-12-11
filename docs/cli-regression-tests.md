@@ -742,6 +742,8 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 ### N. 模型列表刷新
 
+`provider_panel.rs` 第三方目录手动检查：在隔离数据目录的 `cache/models-dev/catalog-v1.json` 放入 24 小时内的目录（至少 17 家非预设、未连接的提供商），用 `drive_dcl.py --mock-provider` 打开 `/provider`。在 Google Gemini 下方的 `Known third-party providers` 按回车，检查每页最多 8 行、左右翻页（包括末页和返回）、按名称/ID/主机筛选后的页数及小终端底栏。回车进入条目，核对协议、地址和密钥环境变量提示；输入测试凭据后核对目录模型的上下文、输出上限与识图能力。退出不保存，再用 `Ctrl+S` 检查仅保存所选模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
+
 `/model refresh` 刷新当前提供商的模型列表，`/provider refresh [ID]` 刷新指定提供商（省略 ID 时刷新当前提供商）。刷新以上游返回的模型 ID 为准：新增上游新出现的模型，移除上游不再返回的模型（包括手工添加的）。同一 ID 保留本地名称、启用状态、上下文窗口和协议等设置；新模型使用现有模板并默认启用。
 
 自动检查：
