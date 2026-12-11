@@ -13,7 +13,7 @@ use deepseek_code_core::native_engine::tool_loop::EngineEvent;
 use deepseek_code_core::native_engine::NativeEngine;
 use deepseek_code_im::agent_port::{
     AgentPort, AgentTurnEvent, ModelCatalog, ModelInfo, ModelSelection, PermissionDecision,
-    PromptInput, QuestionAnswer, QuestionOption, SessionSummary, WorkspaceInfo,
+    PromptInput, QuestionAnswer, SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, LoginSession};
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
@@ -515,18 +515,9 @@ impl AgentPort for NativeAgentPort {
                             input,
                         };
                     }
-                    EngineEvent::AskUser { request_id, tool_use_id, question, options, .. } => {
+                    EngineEvent::AskUser { request_id, tool_use_id, question, options, tool_input } => {
                         pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
-                        yield AgentTurnEvent::QuestionRequested {
-                            request_id,
-                            tool_use_id,
-                            question,
-                            options: options
-                                .into_iter()
-                                .map(|label| QuestionOption { label, description: String::new() })
-                                .collect(),
-                            multi_select: false,
-                        };
+                        yield AgentTurnEvent::question_requested(request_id, tool_use_id, question, options, &tool_input);
                     }
                     EngineEvent::MessageStop { full_text, stop_reason } => {
                         let to_save = if !full_text.trim().is_empty() {

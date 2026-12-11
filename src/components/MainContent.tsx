@@ -2,6 +2,7 @@ import { contentBlocks, hasUnavailableImages, readImageDataUrl, replaceUserText,
 import { appendPdfManifestsToMessage } from '../utils/pdfManifest';
 import { useComposerDrop } from '../features/chat/useComposerDrop';
 import PlanApprovalController from '../features/chat/PlanApprovalController';
+import AskUserDialog from '../features/chat/AskUserDialog';
 import { useCommittedCallback } from '../features/chat/useCommittedCallback';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { planModeFromTool, approvedPermissionModeFromTool } from '../features/streaming/planMode';
@@ -9,7 +10,7 @@ import { ChevronDown, FileText, ArrowUp, RotateCcw, Pencil, Copy, Check, AlertTr
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { IconPlus, IconVoice, IconWebSearch } from './Icons';
 import DeepSeekCodeLogo from './DeepSeekCodeLogo';
-import { getConversation, sendMessage, createConversation, getUser, updateConversation, deleteMessagesFrom, deleteMessagesTail, branchConversation, answerUserQuestion, respondToolPermission, getUserUsage, getGenerationStatus, stopGeneration, getContextSize, getStreamStatus, reconnectStream, getSkills, warmEngine, getProjects, getProject, createProjectConversation, attachConversationToProject, Project, getProviders } from '../api';
+import { getConversation, sendMessage, createConversation, getUser, updateConversation, deleteMessagesFrom, deleteMessagesTail, branchConversation, respondToolPermission, getUserUsage, getGenerationStatus, stopGeneration, getContextSize, getStreamStatus, reconnectStream, getSkills, warmEngine, getProjects, getProject, createProjectConversation, attachConversationToProject, Project, getProviders } from '../api';
 import { listSkillCommands } from '../api/skills';
 import ToolPermissionPrompt from './ToolPermissionPrompt';
 import PermissionDialog, { ApprovalInfo } from './PermissionDialog';
@@ -185,7 +186,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const {
     activeTasks, setActiveTasks,
     toolPermissionDialog, setToolPermissionDialog,
-    askUserDialog, setAskUserDialog,
+    setAskUserDialog,
     expandedMessages, toggleExpandedMessage,
     editingMessageIdx, setEditingMessageIdx,
     editingContent, setEditingContent,
@@ -2344,75 +2345,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
       {/* AskUserQuestion dialog */}
       <PlanApprovalController sessionId={activeId} executing={loading} />
-      {askUserDialog && !askUserDialog.planApprovalRequest && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40">
-          <div className="bg-deepseek-bg border border-deepseek-border rounded-2xl shadow-xl w-[480px] max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-            <div className="px-5 pt-5 pb-3">
-              <h3 className="text-[15px] font-semibold text-deepseek-text mb-1 flex items-center gap-2">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                DeepSeek Code needs your input
-              </h3>
-            </div>
-            <div className="px-5 pb-4 flex flex-col gap-4">
-              {askUserDialog.questions.map((q, qi) => (
-                <div key={qi} className="flex flex-col gap-1.5">
-                  <label className="text-[13px] font-medium text-deepseek-text">{q.question}</label>
-                  {q.options && q.options.length > 0 ? (
-                    <div className="flex flex-col gap-1">
-                      {q.options.map((opt, oi) => {
-                        const selected = askUserDialog.answers[q.question] === opt.label;
-                        return (
-                          <button
-                            key={oi}
-                            onClick={() => setAskUserDialog(prev => prev ? { ...prev, answers: { ...prev.answers, [q.question]: opt.label } } : null)}
-                            className={`text-left px-3 py-2 rounded-lg border text-[13px] transition-colors ${selected ? 'border-accent bg-accent-subtle text-deepseek-text' : 'border-deepseek-border hover:bg-deepseek-hover text-deepseek-textSecondary'}`}
-                          >
-                            <div className="font-medium text-deepseek-text">{opt.label}</div>
-                            {opt.description && <div className="text-[12px] text-deepseek-textSecondary mt-0.5">{opt.description}</div>}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <input
-                      type="text"
-                      className="w-full bg-deepseek-input border border-deepseek-border rounded-lg px-3 py-2 text-[13px] text-deepseek-text outline-none focus:border-deepseek-textSecondary/40 transition-colors"
-                      placeholder={t('chat.answerPlaceholder')}
-                      value={askUserDialog.answers[q.question] || ''}
-                      onChange={e => setAskUserDialog(prev => prev ? { ...prev, answers: { ...prev.answers, [q.question]: e.target.value } } : null)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          document.getElementById('ask-user-submit-btn')?.click();
-                        }
-                      }}
-                      autoFocus={qi === 0}
-                    />
-                  )}
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-end gap-2 px-5 pb-4">
-              <button
-                id="ask-user-submit-btn"
-                onClick={async () => {
-                  if (!askUserDialog || !activeId) return;
-                  const { request_id, tool_use_id, answers } = askUserDialog;
-                  setAskUserDialog(null);
-                  try {
-                    await answerUserQuestion(activeId, request_id, tool_use_id, answers);
-                  } catch (err) {
-                    console.error('Failed to send answer:', err);
-                  }
-                }}
-                className="px-4 py-1.5 text-[13px] text-white bg-accent hover:bg-accent-hover rounded-lg transition-colors font-medium"
-              >
-                Submit
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AskUserDialog sessionId={activeId} />
 
       {toolPermissionDialog && !permissionApproval && <ToolPermissionPrompt key={toolPermissionDialog.request_id} request={toolPermissionDialog} workspace={(() => { const project = projectList.find(project => project.id === (activeId ? currentProjectId : pendingProjectId)); return project?.workspace_path || project?.path; })()} onCancel={async () => {
         const current = toolPermissionDialog;

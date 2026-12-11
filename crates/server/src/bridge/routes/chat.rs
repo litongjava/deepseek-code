@@ -569,6 +569,7 @@ pub(super) async fn start_authorized_chat(
                         "planApprovalRequest": tool_input.get("planApprovalRequest"),
                         "questions": [{
                             "question": question,
+                            "multiSelect": tool_input["multiSelect"].as_bool().unwrap_or(false),
                             "options": options_json
                         }],
                     }))

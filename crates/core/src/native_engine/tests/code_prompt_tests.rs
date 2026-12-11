@@ -131,6 +131,70 @@ async fn immediate_terminal_answers_are_registered_before_events() {
     }
 }
 
+#[tokio::test]
+async fn ask_user_multi_select_reaches_im_question_requested() {
+    use deepseek_code_im::agent_port::AgentTurnEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut executor = ToolLoopExecutor::new(
+        provider("http://127.0.0.1:1", "openai"),
+        vec![],
+        None,
+        128,
+        tx,
+        dir.path().to_string_lossy().into(),
+        ReasoningMode::Standard,
+    );
+    let opts = json!([{"label":"A"}, {"label":"C"}]);
+    let input = json!({"questions":[
+        {"question":"Several?", "options":opts, "multiSelect":true},
+        {"question":"One?", "options":opts}
+    ]});
+    let waiters = executor.get_answer_waiters();
+    let task =
+        tokio::spawn(async move { executor.execute_ask_user_question(&input, "tool").await });
+    for (multi, answer) in [(true, "A, C"), (false, "C")] {
+        let EngineEvent::AskUser {
+            request_id,
+            tool_use_id,
+            question,
+            options,
+            tool_input,
+        } = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected AskUser")
+        };
+        assert_eq!(tool_input["multiSelect"], multi);
+        let event = AgentTurnEvent::question_requested(
+            request_id.clone(),
+            tool_use_id,
+            question,
+            options,
+            &tool_input,
+        );
+        assert!(
+            matches!(event, AgentTurnEvent::QuestionRequested { multi_select, .. } if multi_select == multi)
+        );
+        waiters
+            .lock()
+            .await
+            .remove(&request_id)
+            .unwrap()
+            .send(answer.into())
+            .unwrap();
+    }
+    let (_, output, failed) = task.await.unwrap();
+    assert!(!failed, "{output}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["answers"],
+        json!({"Several?":"A, C", "One?":"C"})
+    );
+}
+
 fn provider(base: &str, format: &str) -> ResolvedProvider {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| crate::config::OrchestrationConfig::init_global().unwrap());

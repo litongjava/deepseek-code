@@ -497,6 +497,8 @@
     "stopUnconfirmed": "Unable to confirm that generation stopped. Please try again.",
     "webSearchUnsupported": "This model’s provider does not support web search",
     "answerPlaceholder": "Type your answer...",
+    "selectAllThatApply": "Pilih semua yang sesuai",
+    "otherAnswer": "Lainnya (opsional)",
     "cancelUnconfirmed": "Turn cancellation could not be confirmed",
     "permissionSessionMissing": "Permission session unavailable",
     "think": "Think",

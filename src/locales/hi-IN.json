@@ -497,6 +497,8 @@
     "stopUnconfirmed": "Unable to confirm that generation stopped. Please try again.",
     "webSearchUnsupported": "This model’s provider does not support web search",
     "answerPlaceholder": "Type your answer...",
+    "selectAllThatApply": "लागू होने वाले सभी विकल्प चुनें",
+    "otherAnswer": "अन्य (वैकल्पिक)",
     "cancelUnconfirmed": "Turn cancellation could not be confirmed",
     "permissionSessionMissing": "Permission session unavailable",
     "think": "Think",

@@ -189,6 +189,31 @@ pub enum AgentTurnEvent {
     },
 }
 
+impl AgentTurnEvent {
+    /// Both native hosts receive one normalized question per engine event.
+    pub fn question_requested(
+        request_id: String,
+        tool_use_id: String,
+        question: String,
+        labels: Vec<String>,
+        tool_input: &Value,
+    ) -> Self {
+        Self::QuestionRequested {
+            request_id,
+            tool_use_id,
+            question,
+            options: labels
+                .into_iter()
+                .map(|label| QuestionOption {
+                    label,
+                    description: String::new(),
+                })
+                .collect(),
+            multi_select: tool_input["multiSelect"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].
 #[async_trait]
 pub trait AgentPort: Send + Sync {

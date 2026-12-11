@@ -536,6 +536,8 @@
     "stopUnconfirmed": "无法确认已停止生成，请重试。",
     "webSearchUnsupported": "当前模型的供应商不支持网页搜索",
     "answerPlaceholder": "输入你的回答…",
+    "selectAllThatApply": "可多选，请勾选所有适用项",
+    "otherAnswer": "其他（选填）",
     "cancelUnconfirmed": "无法确认本轮已取消",
     "permissionSessionMissing": "权限请求所属的会话不可用",
     "think": "思考",

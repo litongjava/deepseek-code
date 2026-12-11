@@ -497,6 +497,8 @@
     "stopUnconfirmed": "Unable to confirm that generation stopped. Please try again.",
     "webSearchUnsupported": "This model’s provider does not support web search",
     "answerPlaceholder": "Type your answer...",
+    "selectAllThatApply": "해당하는 항목을 모두 선택하세요",
+    "otherAnswer": "기타 (선택 사항)",
     "cancelUnconfirmed": "Turn cancellation could not be confirmed",
     "permissionSessionMissing": "Permission session unavailable",
     "think": "Think",

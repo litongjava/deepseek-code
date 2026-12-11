@@ -40,6 +40,8 @@ Windows 调试构建需要较大的栈：工具调用会嵌套很深的 future�
 
 ## 飞书 / Lark 登录和长连接收发
 
+- IM 提问（CLI 和 Desktop/server 共用转换）：`cargo test --locked -p deepseek-code-core --lib ask_user_multi_select_reaches_im_question_requested`；`cargo test --locked -p deepseek-code-im --lib question_parser_handles_single_and_multi_select`。多选时回复 `1,3` 可同时选第一项和第三项；普通单选仍只接受一个编号。
+
 - `cargo test --locked -p deepseek-code-cli --test tools_cli im_login::`：用隔离数据目录启动 `dcl`。登录成功时按配置语言提示一次 `dcl im run`；失败时保留非零退出码和具体原因，并说明该命令可监听已配置的账号。仅查看状态时没有启动提示。
 - `cargo test --locked -p deepseek-code-im --lib channels::feishu::`：本地模拟认证接口、长连接与发送接口。检查无效密钥或无效 token 响应不会写入或覆盖账号；两个渠道均用原账号将模型最终回答以无按钮的 Markdown 卡片发回原会话。检查长代码块跨卡片保留内容和语言，`/help`、错误和通知仍发纯文本。
 - 真实租户另验：启用长连接，订阅 `im.message.receive_v1` 并发布应用。运行 `dcl im run` 后，先单聊发送 `/help`（不依赖模型），再发送普通消息；不要把保存账号或仅启动进程当作收发通过。

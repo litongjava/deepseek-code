@@ -19,8 +19,7 @@ use deepseek_code_core::runtime::{self, RuntimePaths};
 use deepseek_code_core::cache::FileCache;
 use deepseek_code_im::agent_port::{
     AgentPort, AgentTurnEvent, ImRestartRequest, ModelCatalog, ModelInfo, ModelSelection,
-    PermissionDecision, PromptInput, QuestionAnswer, QuestionOption, RestartSupport,
-    SessionSummary, WorkspaceInfo,
+    PermissionDecision, PromptInput, QuestionAnswer, RestartSupport, SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
@@ -1600,18 +1599,9 @@ impl AgentPort for CliAgentPort {
                             input,
                         };
                     }
-                    EngineEvent::AskUser { request_id, tool_use_id, question, options, .. } => {
+                    EngineEvent::AskUser { request_id, tool_use_id, question, options, tool_input } => {
                         pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
-                        yield AgentTurnEvent::QuestionRequested {
-                            request_id,
-                            tool_use_id,
-                            question,
-                            options: options
-                                .into_iter()
-                                .map(|label| QuestionOption { label, description: String::new() })
-                                .collect(),
-                            multi_select: false,
-                        };
+                        yield AgentTurnEvent::question_requested(request_id, tool_use_id, question, options, &tool_input);
                     }
                     EngineEvent::MessageStop { full_text, stop_reason } => {
                         let to_save = if !full_text.trim().is_empty() {
