@@ -200,6 +200,7 @@ fn scripted(state: &Fixture, body: &Value) -> Vec<Value> {
                     "issue_comment",
                     "pr_list",
                     "pr_view",
+                    "pr_status",
                     "pr_create",
                     "pr_comment",
                     "pr_merge",

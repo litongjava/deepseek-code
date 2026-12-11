@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 mod review_threads;
+mod status;
 
 /// The operations this tool exposes. Anything else is refused before running.
 const OPERATIONS: &[&str] = &[
@@ -29,6 +30,7 @@ const OPERATIONS: &[&str] = &[
     "issue_comment",
     "pr_list",
     "pr_view",
+    "pr_status",
     "pr_create",
     "pr_comment",
     "pr_merge",
@@ -43,6 +45,7 @@ const READ_OPERATIONS: &[&str] = &[
     "issue_view",
     "pr_list",
     "pr_view",
+    "pr_status",
     "pr_review_threads",
 ];
 
@@ -228,13 +231,14 @@ pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read and write GitHub issues, pull requests and repository details through the gh CLI".into()),
         name: "GitHub".into(),
-        description: "Read and write GitHub issues, pull requests and repository details through the signed-in `gh` CLI. Operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_create, pr_comment, pr_merge; pr_review_threads, pr_reply, pr_resolve_thread. Reads return normalized JSON. issue_list and pr_list use page/per_page and return next_page; only issue_list accepts a labels filter. pr_review_threads uses cursor/per_page and returns next_cursor, the PR-wide total_count and this page's unresolved_count before filtering. It includes up to 30 comments per thread. Use a returned thread_id to reply or change its resolved state. Writes pass body text on stdin and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\"; check GitHub before trying again. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. pr_merge accepts match_head_commit as a safety guard and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
+        description: "Read and write GitHub issues, pull requests and repository details through the signed-in `gh` CLI. Operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_status, pr_create, pr_comment, pr_merge; pr_review_threads, pr_reply, pr_resolve_thread. Reads return normalized JSON. pr_status summarizes mergeability, reviews, changes and checks, including log tails for up to three failed Actions checks; omit number for the current branch. issue_list and pr_list use page/per_page and return next_page; only issue_list accepts a labels filter. pr_review_threads uses cursor/per_page and returns next_cursor, the PR-wide total_count and this page's unresolved_count before filtering. It includes up to 30 comments per thread. Use a returned thread_id to reply or change its resolved state. Writes pass body text on stdin and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\"; check GitHub before trying again. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. pr_merge accepts match_head_commit as a safety guard and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "operation":{"type":"string","enum":OPERATIONS,"description":"Which GitHub operation to run."},
                 "repo":{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$","description":"Repository as owner/name. Omit to use the repository of the current directory."},
                 "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_view, issue_comment, pr_view, pr_comment, pr_merge and pr_review_threads."},
+                "log_lines":{"type":"integer","minimum":0,"maximum":status::MAX_LOG_LINES,"default":status::DEFAULT_LOG_LINES,"description":"For pr_status, last lines per failed Actions log (also byte-limited). Use 0 to skip fetching logs."},
                 "thread_id":{"type":"string","description":"Review thread node ID returned by pr_review_threads (not a comment ID). Required for pr_reply and pr_resolve_thread."},
                 "include_resolved":{"type":"boolean","default":false,"description":"For pr_review_threads, also return resolved threads. By default only unresolved threads are shown, including outdated ones."},
                 "cursor":{"type":"string","description":"For pr_review_threads, pass next_cursor from the previous page. Omit for the first page."},
@@ -526,6 +530,7 @@ async fn read(
                 }
             })
         }
+        "pr_status" => status::read(program, cwd, repo, input, timeout).await,
         "pr_review_threads" => review_threads::list(program, cwd, repo, input, timeout).await,
         _ => list(program, cwd, operation, repo, input, timeout).await,
     }

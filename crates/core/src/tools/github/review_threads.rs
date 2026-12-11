@@ -14,6 +14,11 @@ const LIST: &str =
     }
   } }
 }";
+const COUNT: &str = "query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+  repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+    reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor } nodes { isResolved } }
+  } }
+}";
 const REPLY: &str = "mutation($id:ID!, $body:String!) {
   addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id, body:$body}) { comment { url } }
 }";
@@ -89,16 +94,29 @@ pub(super) async fn list(
     let (owner, name) = repo
         .split_once('/')
         .context("Expected repository owner/name")?;
-    let (args, body) = request(
-        LIST,
-        json!({"owner":owner,"name":name,"number":number,"first":per_page(input),"cursor":cursor}),
-    );
+    let variables =
+        json!({"owner":owner,"name":name,"number":number,"first":per_page(input),"cursor":cursor});
+    read_page(program, cwd, timeout, LIST, variables, |page| {
+        project_page(page, include_resolved)
+    })
+    .await
+}
+
+async fn read_page(
+    program: &Path,
+    cwd: &str,
+    timeout: Duration,
+    query: &str,
+    variables: Value,
+    project: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let (args, body) = request(query, variables);
     let run = Run {
         value: run_gh(program, cwd, &args, Some(stdin_file(&body)?), timeout).await?,
     };
     finish_read("pr_review_threads", run, |v| {
         graphql_data(v)
-            .and_then(|data| project_page(data, include_resolved))
+            .and_then(|data| project(&data["repository"]["pullRequest"]["reviewThreads"]))
             .unwrap_or_else(|err| {
                 failure(
                     "pr_review_threads",
@@ -110,27 +128,87 @@ pub(super) async fn list(
     })
 }
 
-fn project_page(data: &Value, include_resolved: bool) -> Result<Value> {
-    let page = &data["repository"]["pullRequest"]["reviewThreads"];
+fn next_cursor(page: &Value) -> Result<Option<&str>> {
+    let info = &page["pageInfo"];
+    Ok(
+        if info["hasNextPage"]
+            .as_bool()
+            .context("Missing hasNextPage")?
+        {
+            Some(
+                info["endCursor"]
+                    .as_str()
+                    .context("Missing next review thread cursor")?,
+            )
+        } else {
+            None
+        },
+    )
+}
+
+pub(super) async fn unresolved_count(
+    program: &Path,
+    cwd: &str,
+    repo: &str,
+    number: u64,
+    deadline: std::time::Instant,
+) -> Result<u64> {
+    let (owner, name) = repo
+        .split_once('/')
+        .context("Expected repository owner/name")?;
+    let mut variables = json!({"owner":owner,"name":name,"number":number,"cursor":null});
+    let mut count = 0;
+    // Never report a partial count as the PR-wide total.
+    for _ in 0..100 {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .context("Review thread lookup timed out")?;
+        let result = read_page(program, cwd, remaining, COUNT, variables.clone(), |page| {
+            let mut unresolved = 0;
+            for node in page["nodes"]
+                .as_array()
+                .context("Missing review thread nodes")?
+            {
+                if !node["isResolved"].as_bool().context("Missing isResolved")? {
+                    unresolved += 1;
+                }
+            }
+            Ok(json!({"count":unresolved,"next":next_cursor(page)?}))
+        })
+        .await?;
+        if result["is_error"] == true {
+            bail!(
+                "{}",
+                result["stderr"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or(result["error"].as_str())
+                    .unwrap_or("Review thread lookup failed")
+            );
+        }
+        count += result["count"]
+            .as_u64()
+            .context("Missing unresolved count")?;
+        if result["next"].is_null() {
+            return Ok(count);
+        }
+        ensure!(
+            result["next"] != variables["cursor"],
+            "Repeated review thread cursor"
+        );
+        variables["cursor"] = result["next"].clone();
+    }
+    bail!("Review thread count exceeds the 100-page lookup limit")
+}
+
+fn project_page(page: &Value, include_resolved: bool) -> Result<Value> {
     let nodes = page["nodes"]
         .as_array()
         .context("Missing review thread nodes")?;
     let total = page["totalCount"]
         .as_u64()
         .context("Missing review thread totalCount")?;
-    let info = &page["pageInfo"];
-    let next = if info["hasNextPage"]
-        .as_bool()
-        .context("Missing hasNextPage")?
-    {
-        Some(
-            info["endCursor"]
-                .as_str()
-                .context("Missing next review thread cursor")?,
-        )
-    } else {
-        None
-    };
+    let next = next_cursor(page)?;
     let mut threads = Vec::new();
     let mut unresolved = 0;
     for thread in nodes {

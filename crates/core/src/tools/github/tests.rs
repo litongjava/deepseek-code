@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 mod review_threads;
+mod status;
 
 /// One step of a multi-invocation fake `gh`.
 struct Step {
