@@ -224,6 +224,44 @@ async fn three_transports_record_exact_wire_bytes_and_private_files() {
 }
 
 #[tokio::test]
+async fn recording_preserves_transport_encoding_negotiation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (base, seen, server) = fixture(OPENAI, false, false).await;
+    let client = reqwest::Client::new();
+    for encoding in [None, Some("identity")] {
+        let request = || {
+            let request = client.post(&base).body("{}");
+            match encoding {
+                Some(value) => request.header("accept-encoding", value),
+                None => request,
+            }
+        };
+        request().send().await.unwrap().bytes().await.unwrap();
+        send(
+            request(),
+            &options(temp.path()),
+            &provider(&base, false),
+            "openai",
+            true,
+        )
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        let pair = &seen[seen.len() - 2..];
+        let wire = &pair[0].0["accept-encoding"];
+        assert_eq!(pair[1].0["accept-encoding"], wire);
+        let records = metas(temp.path());
+        let path = sibling(&records.last().unwrap().0, "headers.json");
+        let headers: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(headers["accept-encoding"][0], wire.to_str().unwrap());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn retries_get_two_attempts_and_raw_error_response() {
     let temp = tempfile::tempdir().unwrap();
     let (base, seen, server) = fixture(OPENAI, true, false).await;
