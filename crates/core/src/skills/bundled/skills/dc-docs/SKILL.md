@@ -415,8 +415,8 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 ```json
 {
   "mcpServers": {
-    "aoci": {
-      "command": "D:/bin/aoci.exe",
+    "my-mcp": {
+      "command": "D:/tools/my-mcp-server.exe",
       "args": ["mcp"],
       "enabled": true
     }
@@ -428,7 +428,7 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 ```bash
 "$DCL" mcp state                  # 列出所有服务器状态（写入 config/mcp-states.json）
-"$DCL" mcp state aoci on-demand   # 设置状态：user | on-demand | user-only | off
+"$DCL" mcp state my-mcp on-demand   # 设置状态：user | on-demand | user-only | off
 "$DCL" mcp list                   # 查看配置（独立进程中 running 通常为 false，属正常现象）
 "$DCL" mcp hosts                  # 查看存活 host 及正在运行的服务器 ID
 ```
@@ -440,15 +440,15 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 | `user-only` | 对模型隐藏，模型调用被拒绝。 |
 | `off` | 禁用并停止服务器；重新启用时恢复原状态。 |
 
-注册的工具名为 `mcp__<server>__<tool>`，字符集 `[A-Za-z0-9_-]` 以外的字符替换为下划线。进入会话后用 `/mcp` 检查连接和工具数，例如 `aoci  connected · 9 tools`。直接检验 stdio 时，用标准库探针做握手、列工具或发起一次调用。Windows PowerShell 示例：
+注册的工具名为 `mcp__<server>__<tool>`，字符集 `[A-Za-z0-9_-]` 以外的字符替换为下划线。进入会话后用 `/mcp` 检查连接和工具数，例如 `my-mcp  connected · 9 tools`。直接检验 stdio 时，用标准库探针做握手、列工具或发起一次调用。Windows PowerShell 示例：
 
 ```powershell
-$SERVER = "D:\bin\aoci.exe"
+$SERVER = "D:\tools\my-mcp-server.exe"
 python "$SKILL_DIR/scripts/probe_mcp.py" --command "$SERVER" --arg mcp
-python "$SKILL_DIR/scripts/probe_mcp.py" --command "$SERVER" --arg mcp --call aoci_header
+python "$SKILL_DIR/scripts/probe_mcp.py" --command "$SERVER" --arg mcp --call my_tool
 ```
 
-aoci 默认按 cwd 定位仓库；切换 `-C` 或工作树时，dcl 会设置 stdio 子进程的 cwd。只有固定到单仓库时才配置 `--repo` 或 `cwd`。遇到 `not_initialized`，在目标仓库根执行 `aoci init` 或核查 cwd。新服务仍不可见时重开会话；若 `/mcp` 显示 failed，核对 command、args、cwd 和权限，再用探针复现。env 和 headers 可能含密钥，不要提交个人 mcp-servers.json。
+stdio 服务器通常按 cwd 定位仓库；切换 `-C` 或工作树时，dcl 会设置 stdio 子进程的 cwd。只有固定到单仓库时才配置 `--repo` 或 `cwd`。服务器报出未初始化类错误时，在目标仓库根重试或核查 cwd。新服务仍不可见时重开会话；若 `/mcp` 显示 failed，核对 command、args、cwd 和权限，再用探针复现。env 和 headers 可能含密钥，不要提交个人 mcp-servers.json。
 
 ## 12. 验证完成情况并报告证据
 
