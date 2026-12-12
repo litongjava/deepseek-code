@@ -15,6 +15,7 @@ use deepseek_code_core::{
     },
     permissions::PermissionMode,
     runtime::{self, RuntimePaths, SessionStore},
+    services::compaction::microcompact::CLEARED_TOOL_RESULT,
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -1164,7 +1165,7 @@ async fn anthropic_summary_failure_preserves_the_entire_unseen_parallel_batch() 
     assert_eq!(kinds, [Some("turn"), Some("compaction"), Some("turn")]);
     assert!(calls[1].1.to_string().contains("FRESH_LARGE_RESULT_TOKEN"));
     let second_body = calls[2].1.to_string();
-    assert!(!second_body.contains("[Old tool result content cleared to save context]"));
+    assert!(!second_body.contains(CLEARED_TOOL_RESULT));
     assert!(second_body.contains("FRESH_LARGE_RESULT_TOKEN"));
     assert!(!events.iter().any(|e| matches!(
         e,

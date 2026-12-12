@@ -58,6 +58,10 @@ impl<D: SessionAccess> SessionAccess for Arc<D> {
 }
 
 impl SessionDb {
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        self.stores.data_dir()
+    }
+
     pub fn repository(&self) -> SessionRepository<'static> {
         SessionRepository(Backend::Admitted(self.clone()))
     }
@@ -243,7 +247,7 @@ impl SessionRepository<'_> {
         reply_bytes: Option<usize>,
     ) -> Result<Option<(usize, usize)>> {
         use crate::services::compaction::microcompact::{
-            CLEARED_TOOL_RESULT, MICROCOMPACT_MIN_CHARS,
+            cleared_result_len, MICROCOMPACT_MIN_CHARS,
         };
         use rusqlite::OptionalExtension;
 
@@ -263,7 +267,10 @@ impl SessionRepository<'_> {
                 .filter(|state| state.boundary == boundary_id)
                 .map(|state| state.cleared_results)
                 .unwrap_or(0);
-            let cleared_len = CLEARED_TOOL_RESULT.len();
+            let cleared_len = cleared_result_len(match &self.0 {
+                Backend::Admitted(shard) => shard.data_dir(),
+                Backend::Shared(db, _) => db.data_dir(),
+            });
 
             let mut msg_query = c.prepare_cached(
                 "WITH boundary AS (SELECT sort_order,rowid AS sequence FROM deepseek_code_messages WHERE conversation_id=?1 AND is_compact_boundary=1 ORDER BY sort_order DESC,rowid DESC LIMIT 1)
@@ -412,7 +419,7 @@ mod tests {
     use crate::db::message_repo::ToolCallRow;
     use crate::db::session_store::settings::{Microcompact, MICROCOMPACT};
     use crate::runtime::{RuntimePaths, SessionStore};
-    use crate::services::compaction::microcompact::CLEARED_TOOL_RESULT;
+    use crate::services::compaction::replay_saved_microcompact;
 
     #[test]
     fn active_history_size_respects_microcompact_cleared_tool_results() {
@@ -465,7 +472,22 @@ mod tests {
 
         let (count_after, bytes_after) = repo.active_history_size().unwrap();
         assert_eq!(count_after, 2);
-        let expected_drop = (big_output.len() - CLEARED_TOOL_RESULT.len()) * 2;
+        let directory = session.data_dir().join("cache").join("tool-outputs");
+        assert!(!directory.exists(), "usage estimation must not write files");
+        let replay = || {
+            let mut history = vec![serde_json::json!({"role":"tool","content":big_output}); 3];
+            history.push(serde_json::json!({"role":"assistant","content":"received"}));
+            replay_saved_microcompact(&session, None, &mut history).unwrap();
+            assert_eq!(history[0]["content"], history[1]["content"]);
+            assert_eq!(history[2]["content"], big_output);
+            history[0]["content"].as_str().unwrap().to_owned()
+        };
+        let marker = replay();
+        let (_, path) = marker.rsplit_once("\noutput_file: ").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), big_output);
+        assert_eq!(marker, replay());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        let expected_drop = (big_output.len() - marker.len()) * 2;
         assert_eq!(bytes_before - bytes_after, expected_drop);
     }
 }

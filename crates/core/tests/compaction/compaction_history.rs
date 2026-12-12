@@ -1182,11 +1182,16 @@ async fn anthropic_compaction_clears_only_recoverable_successful_blocks() -> any
             if let Some(expected) = expected {
                 assert_eq!(text, expected);
             } else {
-                assert_eq!(text.lines().count(), 1);
+                assert_eq!(text.lines().count(), 2);
+                assert!(text.starts_with(compaction::microcompact::CLEARED_TOOL_RESULT));
                 assert!(text.contains(&json!(command).to_string()), "{text}");
                 assert!(text.contains("Bash"));
                 assert!(text.contains("121 lines, 1201 bytes"), "{text}");
-                assert!(text.contains("use ContextSearch to retrieve if needed"));
+                assert!(text.contains("use ContextSearch"));
+                let (_, path) = text
+                    .rsplit_once("\noutput_file: ")
+                    .expect("saved Bash output");
+                assert_eq!(std::fs::read_to_string(path)?, old);
             }
         }
     }

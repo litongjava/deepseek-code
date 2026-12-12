@@ -2135,7 +2135,7 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 ### I38 压缩时合并任务通知与同伴消息
 
 - `cargo test --locked -p deepseek-code-core --test compaction native_compaction::compaction_consolidates_only_archived_rows`。用临时会话和本地 Responses 服务逐项比较原生请求与文本回退。核对旧通知、独立任务、用户引用、未完成回合、失败命令与原始行数/字节数；提交边界后用 ContextSearch 搜索原工具结果。
-- `cargo test --locked -p deepseek-code-core --test compaction -- compaction_history::first_iteration_peer_delivery compaction_history::anthropic_compaction_clears`。对照普通请求与压缩输入中通知的数量，核对 peer 引文标记、Anthropic 调用与结果配对、多行命令的单行占位，以及阈值边界。
+- `cargo test --locked -p deepseek-code-core --test compaction -- compaction_history::first_iteration_peer_delivery compaction_history::anthropic_compaction_clears`。对照普通请求与压缩输入中通知的数量，核对 peer 引文标记、Anthropic 调用与结果配对及阈值边界。旧结果的首行提示可用 Read 读取，多行命令转义后仍在首行；第二行 `output_file:` 指向的文件应与原始输出一致。
 - 模拟提供商可验证两条路径收到的指令。验证模型实际生成的摘要时，使用包含失败后重试、尚未验证的修复和同伴报告的会话执行 `/compact`，检查 Completed / Verified / Remaining / Not done 四栏、未完成项与逐字诊断、同伴报告的来源。
 
 ### I60 本地压力摘要保留失败证据

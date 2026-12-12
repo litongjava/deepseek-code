@@ -2,10 +2,32 @@ use super::outcome::{pending_status, ToolOutcome};
 use crate::db::session_store::settings::Microcompact;
 use crate::native_engine::token_counter::TokenCounter;
 use serde_json::{json, Value};
+use std::path::Path;
 
 const KEEP_RECENT: usize = 10;
 pub const MICROCOMPACT_MIN_CHARS: usize = 1000;
-pub const CLEARED_TOOL_RESULT: &str = "[Old tool result content cleared to save context]";
+pub const CLEARED_TOOL_RESULT: &str = "[Tool output omitted to save context. Use Read if needed.]";
+const OUTPUT_FILE: &str = "\noutput_file: ";
+
+fn output_directory(root: &Path) -> std::path::PathBuf {
+    root.join("cache").join("tool-outputs")
+}
+
+pub(crate) fn cleared_result_len(root: &Path) -> usize {
+    // save_output_in uses a SHA-256 hex filename. Size queries must not spill.
+    let dir = output_directory(root);
+    let dir_len = dunce::simplified(&dir).as_os_str().len();
+    CLEARED_TOOL_RESULT.len() + OUTPUT_FILE.len() + dir_len + 1 + 64 + ".txt".len()
+}
+
+fn save_result(root: &Path, output: &str) -> Option<String> {
+    let dir = output_directory(&std::path::absolute(root).ok()?);
+    let path = crate::performance::save_output_in(&dir, output.as_bytes())
+        .inspect_err(|e| tracing::warn!(%e, "Keeping tool result: could not save output"))
+        .ok()?;
+    let path = dunce::simplified(&path).to_str()?;
+    Some(format!("{OUTPUT_FILE}{path}"))
+}
 
 fn is_large_tool_content(content: &Value) -> bool {
     match content {
@@ -23,23 +45,25 @@ fn is_large_tool_content(content: &Value) -> bool {
     }
 }
 
-/// Replaces large tool results in `messages` with a short placeholder, in
-/// either provider's history format.
+fn clear_result(content: &mut Value, root: &Path) -> bool {
+    if !is_large_tool_content(content) {
+        return true;
+    }
+    // Preserve text verbatim, and keep structured blocks (including images) lossless.
+    let saved = match content.as_str() {
+        Some(text) => save_result(root, text),
+        None => save_result(root, &content.to_string()),
+    };
+    let Some(note) = saved else {
+        return false;
+    };
+    *content = format!("{CLEARED_TOOL_RESULT}{note}").into();
+    true
+}
+
 pub fn clear_tool_results(messages: &mut [Value]) {
-    for message in messages {
-        if message["role"] == "tool" && is_large_tool_content(&message["content"]) {
-            message["content"] = json!(CLEARED_TOOL_RESULT);
-        }
-        if let Some(blocks) = message["content"].as_array_mut() {
-            for block in blocks
-                .iter_mut()
-                .filter(|block| block["type"] == "tool_result")
-            {
-                if is_large_tool_content(&block["content"]) {
-                    block["content"] = json!(CLEARED_TOOL_RESULT);
-                }
-            }
-        }
+    if let Ok(root) = crate::runtime::resolve_default_data_dir() {
+        clear_tool_result_slots(messages, usize::MAX, &root);
     }
 }
 
@@ -63,18 +87,15 @@ fn count_tool_result_slots(messages: &[Value]) -> usize {
 /// both OpenAI (`role: "tool"`) and Anthropic (`tool_result` content blocks),
 /// so a long single-turn Anthropic tool loop can clear older results even when
 /// all tool calls share a single replayed `user` message.
-fn clear_tool_result_slots(messages: &mut [Value], limit: usize) {
-    if limit == 0 {
-        return;
-    }
+fn clear_tool_result_slots(messages: &mut [Value], limit: usize, root: &Path) -> bool {
     let mut seen = 0usize;
     for message in messages {
         if seen >= limit {
             break;
         }
         if message["role"] == "tool" {
-            if is_large_tool_content(&message["content"]) {
-                message["content"] = json!(CLEARED_TOOL_RESULT);
+            if !clear_result(&mut message["content"], root) {
+                return false;
             }
             seen += 1;
             if seen >= limit {
@@ -89,13 +110,14 @@ fn clear_tool_result_slots(messages: &mut [Value], limit: usize) {
                 if seen >= limit {
                     break;
                 }
-                if is_large_tool_content(&block["content"]) {
-                    block["content"] = json!(CLEARED_TOOL_RESULT);
+                if !clear_result(&mut block["content"], root) {
+                    return false;
                 }
                 seen += 1;
             }
         }
     }
+    true
 }
 
 /// Everything since the last assistant message may be awaiting first delivery,
@@ -108,7 +130,7 @@ fn delivered_end(rows: &[Value]) -> usize {
 
 /// Last resort for an oversized request copy. Only discard old results until
 /// the window fits. A new unbounded Read gets a preview, never a placeholder.
-pub(crate) fn fit_tool_results(rows: &mut [Value], capacity: usize) {
+pub(crate) fn fit_tool_results(rows: &mut [Value], capacity: usize, root: Option<&Path>) {
     let end = delivered_end(rows);
     let mut eligible = count_tool_result_slots(rows).saturating_sub(KEEP_RECENT);
     let mut excess = TokenCounter::estimate(rows).saturating_sub(capacity);
@@ -120,7 +142,11 @@ pub(crate) fn fit_tool_results(rows: &mut [Value], capacity: usize) {
         let slots = count_tool_result_slots(one);
         if slots > 0 {
             let before = TokenCounter::estimate(one);
-            clear_tool_result_slots(one, eligible);
+            if let Some(root) = root {
+                if !clear_tool_result_slots(one, eligible, root) {
+                    return;
+                }
+            }
             excess = excess.saturating_sub(before.saturating_sub(TokenCounter::estimate(one)));
             eligible = eligible.saturating_sub(slots);
         }
@@ -150,11 +176,22 @@ pub fn replay(
     state: &mut Microcompact,
     window: Option<u32>,
 ) -> anyhow::Result<bool> {
+    let root = crate::runtime::resolve_default_data_dir()?;
+    Ok(replay_in(history, state, window, &root))
+}
+
+pub(super) fn replay_in(
+    history: &mut [Value],
+    state: &mut Microcompact,
+    window: Option<u32>,
+    root: &Path,
+) -> bool {
     let end = delivered_end(history);
-    clear_tool_results(&mut history[..state.through.min(end)]);
-    clear_tool_result_slots(&mut history[..end], state.cleared_results);
-    if window.is_none() {
-        return Ok(false);
+    // The row and slot cursors cover overlapping prefixes. Save each result once.
+    let slots =
+        count_tool_result_slots(&history[..state.through.min(end)]).max(state.cleared_results);
+    if !clear_tool_result_slots(&mut history[..end], slots, root) || window.is_none() {
+        return false;
     }
     let estimated = TokenCounter::estimate(history);
     let next_through = through(state.through, history.len(), estimated, window).min(end);
@@ -162,13 +199,15 @@ pub fn replay(
     let next_slots = through(state.cleared_results, total_slots, estimated, window)
         .min(count_tool_result_slots(&history[..end]));
     if next_through == state.through && next_slots == state.cleared_results {
-        return Ok(false);
+        return false;
+    }
+    let slots = count_tool_result_slots(&history[..next_through]).max(next_slots);
+    if !clear_tool_result_slots(&mut history[..end], slots, root) {
+        return false;
     }
     state.through = next_through;
     state.cleared_results = next_slots;
-    clear_tool_results(&mut history[..next_through]);
-    clear_tool_result_slots(&mut history[..end], next_slots);
-    Ok(true)
+    true
 }
 
 pub fn through(current: usize, len: usize, estimated_tokens: usize, window: Option<u32>) -> usize {
@@ -196,6 +235,7 @@ pub fn through(current: usize, len: usize, estimated_tokens: usize, window: Opti
 pub(crate) fn consolidate(
     rows: &mut Vec<Value>,
     session: &crate::db::session_store::SessionRead<'_>,
+    root: &Path,
     active: bool,
     protected_input: Option<usize>,
 ) -> anyhow::Result<()> {
@@ -244,13 +284,13 @@ pub(crate) fn consolidate(
 
     for row in &mut rows[..old_end.min(active_start)] {
         if row["role"] == "tool" {
-            clear_archived_result(row, "tool_call_id", session)?;
+            clear_archived_result(row, "tool_call_id", session, root)?;
         } else if let Some(blocks) = row.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks
                 .iter_mut()
                 .filter(|b| b["type"] == "tool_result" && b["is_error"] != true)
             {
-                clear_archived_result(block, "tool_use_id", session)?;
+                clear_archived_result(block, "tool_use_id", session, root)?;
             }
         }
     }
@@ -409,6 +449,7 @@ fn clear_archived_result(
     result: &mut Value,
     id_field: &str,
     session: &crate::db::session_store::SessionRead<'_>,
+    root: &Path,
 ) -> anyhow::Result<()> {
     let Some(id) = crate::db::model_results::result_occurrence(result, id_field) else {
         return Ok(());
@@ -450,10 +491,18 @@ fn clear_archived_result(
     if outcome.failed || outcome.unfinished() {
         return Ok(());
     }
+    let Some(note) = save_result(root, &output) else {
+        return Ok(());
+    };
     let target = tool_target(&args).unwrap_or(id);
     // Quoting keeps even a multiline shell command on a single line.
-    result["content"] = format!("{CLEARED_TOOL_RESULT} {name} {} ({} lines, {} bytes); use ContextSearch to retrieve if needed",
-            json!(target), output.lines().count(), output.len()).into();
+    result["content"] = format!(
+        "{CLEARED_TOOL_RESULT} {name} {} ({} lines, {} bytes); use ContextSearch for related history.{note}",
+        json!(target),
+        output.lines().count(),
+        output.len()
+    )
+    .into();
     Ok(())
 }
 

@@ -1647,15 +1647,20 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             matching[0]["output"].as_str().unwrap()
         };
         let placeholder = output("old");
-        assert_eq!(placeholder.lines().count(), 1);
+        assert_eq!(placeholder.lines().count(), 2);
+        assert!(placeholder.starts_with(compaction::microcompact::CLEARED_TOOL_RESULT));
         for part in [
             "Read",
             "src/main.rs",
             &format!("3 lines, {} bytes", old.len()),
-            "use ContextSearch to retrieve if needed",
+            "use ContextSearch",
         ] {
             assert!(placeholder.contains(part), "{placeholder}");
         }
+        let (_, path) = placeholder
+            .rsplit_once("\noutput_file: ")
+            .expect("saved Read output");
+        assert_eq!(std::fs::read_to_string(path)?, old);
         assert_eq!(output("failed"), failed);
         assert_eq!(output("hook-failure"), hook_failure);
         assert!(output("status-data").contains("use ContextSearch"));

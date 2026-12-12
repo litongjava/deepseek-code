@@ -1493,10 +1493,7 @@ pub(crate) fn apply_persisted_boundary(
 }
 
 #[cfg(test)]
-use microcompact::{
-    clear_tool_results, through as microcompact_through, CLEARED_TOOL_RESULT,
-    MICROCOMPACT_MIN_CHARS,
-};
+use microcompact::{clear_tool_results, through as microcompact_through, MICROCOMPACT_MIN_CHARS};
 
 /// Replays any previously persisted microcompact cursor without advancing it,
 /// keeping the prompt prefix immutable for normal turns so Prompt Cache stays warm.
@@ -1515,7 +1512,7 @@ pub fn replay_saved_microcompact(
         return Ok(());
     };
     let mut state = state;
-    let _ = microcompact::replay(history, &mut state, None)?;
+    microcompact::replay_in(history, &mut state, None, shard.data_dir());
     Ok(())
 }
 
@@ -1534,7 +1531,7 @@ pub fn microcompact(
         .preference(MICROCOMPACT)?
         .filter(|state| state.boundary == boundary)
         .unwrap_or_else(|| Microcompact::for_boundary(boundary));
-    let changed = microcompact::replay(history, &mut state, window)?;
+    let changed = microcompact::replay_in(history, &mut state, window, shard.data_dir());
     if changed {
         repository.set_preference(MICROCOMPACT, Some(&state))?;
     }
@@ -1545,8 +1542,18 @@ pub fn microcompact(
 mod microcompact_tests {
     use super::*;
 
+    fn saved_output(marker: &Value) -> String {
+        let note = marker.as_str().unwrap();
+        let path = note
+            .strip_prefix("[Tool output omitted to save context. Use Read if needed.]\noutput_file: ")
+            .expect("saved tool result");
+        assert!(std::path::Path::new(path).is_absolute());
+        std::fs::read_to_string(path).unwrap()
+    }
+
     #[test]
     fn pressure_only_clears_needed_delivered_results_and_keeps_the_whole_new_batch() {
+        let dir = tempfile::tempdir().unwrap();
         let mut rows = vec![
             json!({"role":"tool", "content":"old".repeat(1000)}),
             json!({"role":"tool", "content":"second".repeat(500)}),
@@ -1558,11 +1565,33 @@ mod microcompact_tests {
         rows.push(json!({"role":"user", "content":"steer"}));
         let original = rows.clone();
         let size = crate::native_engine::token_counter::TokenCounter::estimate(&rows);
-        microcompact::fit_tool_results(&mut rows, size - 100);
-        assert_eq!(rows[0]["content"], CLEARED_TOOL_RESULT);
+        microcompact::fit_tool_results(&mut rows, size - 100, Some(dir.path()));
+        assert_eq!(saved_output(&rows[0]["content"]), original[0]["content"]);
         assert_eq!(&rows[1..], &original[1..]);
-        microcompact::fit_tool_results(&mut rows, 1);
+        microcompact::fit_tool_results(&mut rows, 1, Some(dir.path()));
+        assert_eq!(saved_output(&rows[1]["content"]), original[1]["content"]);
         assert_eq!(&rows[2..], &original[2..]);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_output_and_does_not_advance_the_cursor() {
+        use crate::db::session_store::settings::Microcompact;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cache"), "not a directory").unwrap();
+        let mut rows = vec![json!({"role":"tool", "content":"数据\n".repeat(400)}); 12];
+        rows.push(json!({"role":"assistant","content":"received"}));
+        let original = rows.clone();
+        let mut state = Microcompact::for_boundary("");
+        assert!(!microcompact::replay_in(
+            &mut rows,
+            &mut state,
+            Some(1000),
+            dir.path()
+        ));
+        assert_eq!(state, Microcompact::for_boundary(""));
+        assert_eq!(rows, original);
+        microcompact::fit_tool_results(&mut rows, 1, Some(dir.path()));
+        assert_eq!(rows, original);
     }
 
     #[test]
@@ -1580,10 +1609,19 @@ mod microcompact_tests {
             json!({"role":"tool","content":"small"}),
             json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":big}]},{"type":"text","text":big}]}),
         ];
-        clear_tool_results(&mut history);
-        assert_eq!(history[0]["content"], CLEARED_TOOL_RESULT);
+        let dir = tempfile::tempdir().unwrap();
+        let scope = crate::runtime::AccountScope {
+            data_dir: dir.path().to_owned(),
+            confined: false,
+        };
+        crate::runtime::with_scope_sync(scope, || clear_tool_results(&mut history));
+        assert_eq!(saved_output(&history[0]["content"]), big);
         assert_eq!(history[1]["content"], "small");
-        assert_eq!(history[2]["content"][0]["content"], CLEARED_TOOL_RESULT);
+        let saved = saved_output(&history[2]["content"][0]["content"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).unwrap(),
+            json!([{"type":"text","text":big}])
+        );
         assert_eq!(history[2]["content"][1]["text"], big);
     }
 
@@ -1607,19 +1645,21 @@ mod microcompact_tests {
             json!({"role": "user", "content": blocks}),
         ];
         let mut state = Microcompact::for_boundary("");
-        assert!(!microcompact::replay(&mut history, &mut state, Some(4_000)).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let replay = |rows: &mut [Value], state: &mut Microcompact| {
+            microcompact::replay_in(rows, state, Some(4_000), dir.path())
+        };
+        assert!(!replay(&mut history, &mut state));
         assert_eq!(state.cleared_results, 0);
+        assert!(!dir.path().join("cache").exists());
         history.push(json!({"role":"assistant", "content":"Received"}));
-        assert!(microcompact::replay(&mut history, &mut state, Some(4_000)).unwrap());
+        assert!(replay(&mut history, &mut state));
         assert_eq!(state.through, 0);
         assert_eq!(state.cleared_results, 5);
         let results = history[2]["content"].as_array().unwrap();
         for (i, block) in results.iter().enumerate() {
             if i < 5 {
-                assert_eq!(
-                    block["content"], CLEARED_TOOL_RESULT,
-                    "slot {i} should be cleared"
-                );
+                assert_eq!(saved_output(&block["content"]), format!("slot-{i}-{big}"));
             } else {
                 assert!(
                     block["content"]

@@ -24,6 +24,7 @@ impl CompactionHistory {
             crate::services::compaction::microcompact::consolidate(
                 &mut self.rows,
                 session,
+                shard.data_dir(),
                 active,
                 self.protected_input,
             )?;
@@ -76,20 +77,32 @@ pub(super) enum MidTurnCompact {
     Cancelled,
 }
 
-/// Keep the admitted instructions and tool call IDs in the next request.
-fn fit_admitted_inputs(rows: &mut [Value], capacity: usize) -> Result<bool> {
-    if TokenCounter::estimate(rows) <= capacity {
-        return Ok(false);
-    }
-    crate::services::compaction::microcompact::fit_tool_results(rows, capacity);
-    anyhow::ensure!(
-        TokenCounter::estimate(rows) <= capacity,
-        "Context overflow: the current turn's admitted inputs exceed the model window"
-    );
-    Ok(true)
-}
-
 impl ToolLoopExecutor {
+    fn fit_tool_results(&self, rows: &mut [Value], capacity: usize) {
+        let root = match &self.executor_history {
+            Some(ExecutorHistory::Session(shard)) => Some(shard.data_dir()),
+            Some(ExecutorHistory::Shared(db, _)) => Some(db.data_dir()),
+            None => self
+                .search_config_path
+                .as_deref()
+                .and_then(crate::data_layout::data_root_of),
+        };
+        crate::services::compaction::microcompact::fit_tool_results(rows, capacity, root);
+    }
+
+    /// Keep the admitted instructions and tool call IDs in the next request.
+    fn fit_admitted_inputs(&self, rows: &mut [Value], capacity: usize) -> Result<bool> {
+        if TokenCounter::estimate(rows) <= capacity {
+            return Ok(false);
+        }
+        self.fit_tool_results(rows, capacity);
+        anyhow::ensure!(
+            TokenCounter::estimate(rows) <= capacity,
+            "Context overflow: the current turn's admitted inputs exceed the model window"
+        );
+        Ok(true)
+    }
+
     pub(super) fn acknowledge_model_inputs(&mut self) -> Result<()> {
         if let Some(ExecutorHistory::Session(shard)) = &self.executor_history {
             shard.acknowledge_model_inputs(&self.pending_inputs)?;
@@ -1184,7 +1197,7 @@ impl ToolLoopExecutor {
                 .render_canonical_history(&self.messages, encode)?
                 .wire_rows;
             window.extend(tail);
-            Self::fit_pressure_window(window, capacity).map(drop)
+            self.fit_pressure_window(window, capacity).map(drop)
         })();
         let after = rebuilt
             .as_ref()
@@ -1204,6 +1217,7 @@ impl ToolLoopExecutor {
     }
 
     fn fit_pressure_window<M: serde::Serialize + serde::de::DeserializeOwned>(
+        &self,
         window: &mut Vec<M>,
         capacity: usize,
     ) -> Result<bool> {
@@ -1213,7 +1227,7 @@ impl ToolLoopExecutor {
             .collect::<serde_json::Result<Vec<_>>>()?;
         let changed = TokenCounter::estimate(&rows) > capacity;
         if changed {
-            crate::services::compaction::microcompact::fit_tool_results(&mut rows, capacity);
+            self.fit_tool_results(&mut rows, capacity);
             anyhow::ensure!(TokenCounter::estimate(&rows) <= capacity,
                 "Context overflow: the admitted inputs and required context exceed the model window");
             *window = rows
@@ -1287,7 +1301,7 @@ impl ToolLoopExecutor {
                 .unwrap_or(live.boundary_len)
                 .max(live.boundary_len);
             let protected = rows.get_mut(end..).context("Invalid in-flight compaction boundary")?;
-            trimmed = fit_admitted_inputs(protected, capacity)?;
+            trimmed = self.fit_admitted_inputs(protected, capacity)?;
             if trimmed {
                 for (wire, row) in window[end..].iter_mut().zip(protected) {
                     *wire = serde_json::from_value(row.clone())?;
@@ -1540,7 +1554,7 @@ impl ToolLoopExecutor {
                 let extra_index = persisted_len.saturating_sub(self.messages.len());
                 let end = cut.prefix_len + extra_index;
                 anyhow::ensure!(end <= persisted_len, "Invalid native compaction cut");
-                fit_admitted_inputs(&mut rows[end..], capacity)?;
+                self.fit_admitted_inputs(&mut rows[end..], capacity)?;
                 let result = self
                     .generate_auto_compaction(gate, &shard, snapshot, "")
                     .await;
@@ -1576,7 +1590,7 @@ impl ToolLoopExecutor {
                     )
                     .await;
             }
-            return Ok(Self::fit_pressure_window(window, capacity)? || microcompact_changed);
+            return Ok(self.fit_pressure_window(window, capacity)? || microcompact_changed);
         }
 
         // Compress only the history preceding the current typed exchange. Its
@@ -1627,7 +1641,7 @@ impl ToolLoopExecutor {
         self.remove_compaction_indexes(&mut rows);
         self.remove_compaction_indexes(&mut suffix);
         if protected.is_some() && TokenCounter::estimate(&suffix) > capacity {
-            crate::services::compaction::microcompact::fit_tool_results(&mut suffix, capacity);
+            self.fit_tool_results(&mut suffix, capacity);
             if durable_len.is_none() && TokenCounter::estimate(&suffix) > capacity {
                 // The summary planner can split an input too large for a normal turn.
                 return Ok(microcompact_changed);
@@ -1694,10 +1708,7 @@ impl ToolLoopExecutor {
                 })
                 .collect();
             if TokenCounter::estimate(&compressed) > capacity {
-                crate::services::compaction::microcompact::fit_tool_results(
-                    &mut compressed,
-                    capacity,
-                );
+                self.fit_tool_results(&mut compressed, capacity);
                 if durable_len.is_none() && TokenCounter::estimate(&compressed) > capacity {
                     return Ok(microcompact_changed);
                 }
