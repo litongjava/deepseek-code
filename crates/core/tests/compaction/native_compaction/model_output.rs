@@ -247,8 +247,7 @@ async fn base64_review_session_messages_on_provider_wire() {
     let _ = f.server.await;
 }
 
-/// These expected strings are shared with the main-revision control. Each consumer
-/// has its own representation: history and native compaction keep JSON, I6 renders stdout.
+/// Stored history keeps JSON; native compaction uses the same views as the main request.
 #[tokio::test]
 async fn base64_review_ordinary_consumer_wire_matrix() {
     let f = fixture(0).await;
@@ -323,7 +322,7 @@ async fn base64_review_ordinary_consumer_wire_matrix() {
         .filter(|i| i["type"] == "function_call_output")
         .map(|i| &i["output"])
         .collect();
-    assert_eq!(outputs, vec![&json!(raw); 2]);
+    assert_eq!(outputs, vec![&json!(cases[0].2), &json!(cases[1].2)]);
     f.server.abort();
     let _ = f.server.await;
 }

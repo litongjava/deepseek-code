@@ -143,7 +143,7 @@ async fn queued_compaction(autocompact: bool) -> Result<()> {
         async move {
             if headers.get("x-dcl-request-kind").is_some_and(|kind| kind == "compaction") {
                 if autocompact {
-                    // The 24,000-token window triggers at 19,200. Observe the
+                    // The 48,000-token window triggers at 38,400. Observe the
                     // admitted input's pending marker while its prefix is being summarized.
                     let (stores, shard) = summary_session.get().unwrap();
                     check_admitted(stores, shard).unwrap();
@@ -165,7 +165,7 @@ async fn queued_compaction(autocompact: bool) -> Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let cli = Cli::try_parse_from(["dcl", "--print", "--path", root.path().to_str().unwrap()])?;
     let provider = serde_json::from_value(
-        json!({"id":"fixture","name":"Fixture","base_url":url,"api_key":"fixture-only","api_format":"openai","enabled":true,"models":[{"id":"model","name":"fixture","enabled":true,"max_tokens":4096,"context_window":if autocompact {24000} else {128000},"supports_vision":false,"supports_web_search":false}]}),
+        json!({"id":"fixture","name":"Fixture","base_url":url,"api_key":"fixture-only","api_format":"openai","enabled":true,"models":[{"id":"model","name":"fixture","enabled":true,"max_tokens":4096,"context_window":if autocompact {48000} else {128000},"supports_vision":false,"supports_web_search":false}]}),
     )?;
     let session = Session::open(
         &cli,

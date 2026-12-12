@@ -788,6 +788,7 @@ impl CompactionRecord {
                 .unwrap_or_else(|| transcript.chars().count().div_ceil(3) as u64);
             let meta = json!({"session_id":session,"trigger":trigger,"started_at":chrono::Utc::now().to_rfc3339(),
                 "ended_at":null,"completed":false,"before_estimated_tokens":before_estimated_tokens,
+                "before_estimate_basis":"transcript_before_rendering",
                 "before_messages":rows,"summary":null,"after_boundary":null,"request_sequences":[]});
             write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
             crate::fs::unlock_file(&lock)?;
@@ -817,6 +818,8 @@ impl CompactionRecord {
         self.meta["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
         self.meta["summary"] = json!(summary.text);
         self.meta["after_boundary"] = json!(boundary);
+        self.meta["compaction_input_tokens"] = json!(summary.input.measured);
+        self.meta["compaction_input_estimated_tokens"] = json!(summary.input.estimated);
         self.meta["after_native_content"] = json!(summary.native);
         self.save();
     }

@@ -138,27 +138,11 @@ impl super::ToolLoopExecutor {
         }
     }
 
-    /// Native compaction keeps short structured results intact, but must not
-    /// expand a preview back into the full stored log.
-    pub(super) fn preview_large_results(&self, messages: &mut [Value]) -> anyhow::Result<()> {
-        visit_history_outputs(messages, |name, id, occurrence, content, _, collapsed| {
-            if let Some(text) = content
-                .as_str()
-                .filter(|s| s.len() > MODEL_TOOL_OUTPUT_BYTES)
-            {
-                if !collapsed && !self.projected_results.contains(id, content) {
-                    *content = Value::String(self.ordinary_preview(name, text, Some(occurrence)));
-                }
-            }
-            Ok(false)
-        })
-    }
-
     pub(super) fn render_history(&self, messages: &mut [Value]) -> anyhow::Result<()> {
         visit_history_outputs(
             messages,
-            |name, _, occurrence, content, openai, collapsed| {
-                if !collapsed {
+            |name, id, occurrence, content, openai, collapsed| {
+                if !collapsed && !self.projected_results.contains(id, content) {
                     if let Some(text) = content.as_str() {
                         *content =
                             Value::String(self.ordinary_preview(name, text, Some(occurrence)));

@@ -1078,6 +1078,7 @@ pub async fn reactive_compact(
     turn: &mut deepseek_code_core::db::turn_repo::TurnTimer,
     gate: &AutoCompactionGate,
     format: OutputFormat,
+    local_estimate: bool,
 ) -> Result<Option<String>> {
     if let Some(error) = gate.provider_rejection() {
         return Err(error);
@@ -1100,7 +1101,11 @@ pub async fn reactive_compact(
     }
     compaction_notice(
         format,
-        "Context limit reached; compacting the conversation and retrying…",
+        if local_estimate {
+            "Estimated request exceeds the context budget; compacting before sending…"
+        } else {
+            "Context limit reached; compacting the conversation and retrying…"
+        },
     )?;
     if let Err(error) = compact_automatic(
         gate,

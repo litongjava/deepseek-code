@@ -87,6 +87,8 @@ async fn reply(
     }
     let input = if tool_call {
         110_000
+    } else if kind == "compaction" && body.to_string().contains("large compact usage") {
+        312_554
     } else if kind == "compaction" {
         31_000
     } else if body.to_string().contains("threshold seed.") {
@@ -245,7 +247,8 @@ async fn pre_turn_and_native_compaction_keep_the_taskget_preview() {
     let g = Gateway::open(Protocol::Native, "/v1", true).await;
     g.store.append(&g.id, "user", "Check the task.").unwrap();
     let message = g.store.append(&g.id, "assistant", "").unwrap();
-    let raw = json!({"status":"completed","output":"task output line\n".repeat(13000)}).to_string();
+    // Even the engine's hard preflight must size the preview, not this >128k-token log.
+    let raw = json!({"status":"completed","output":"task output line\n".repeat(30000)}).to_string();
     g.store
         .db
         .shard_sql(&g.id, |db| {
@@ -305,6 +308,171 @@ async fn pre_turn_and_native_compaction_keep_the_taskget_preview() {
         .unwrap()
         .unwrap();
     assert_eq!(stored[0].output.as_deref(), Some(raw.as_str()));
+}
+
+#[tokio::test]
+async fn first_replay_respects_the_cli_threshold() {
+    let g = Gateway::open(Protocol::Native, "/v1", true).await;
+    // Above the legacy 0.9 * 0.7 replay cutoff, below 80% and the hard budget.
+    g.store
+        .append(&g.id, "user", &"evidence ".repeat(28_000))
+        .unwrap();
+    g.store.append(&g.id, "assistant", "Reviewed.").unwrap();
+    g.print(FOLLOW, false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn"]
+    );
+    assert!(calls[0].1.to_string().contains("Reviewed."));
+}
+
+#[tokio::test]
+async fn partial_wire_counts_use_reported_input_plus_text_growth() {
+    let g = Gateway::open(Protocol::Native, "/v1", true).await;
+    g.store
+        .append(&g.id, "user", &"evidence ".repeat(28_000))
+        .unwrap();
+    g.store.append(&g.id, "assistant", "Reviewed.").unwrap();
+    g.print(FOLLOW, false).await;
+    // Simulate an opaque part: the previous input is measured, not fully estimable.
+    let changed = g
+        .store
+        .db
+        .shard_sql(&g.id, |db| {
+            db.execute(
+                "UPDATE deepseek_code_message_trajectory_requests SET extra_json=json_set(extra_json,
+                 '$.contextUsage.estimated_input_tokens',NULL,'$.contextUsage.history.unknown_parts',1)
+                 WHERE json_extract(extra_json,'$.contextUsage.version')=1",
+                [],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, 1);
+    g.store
+        .append(&g.id, "user", &"additional evidence ".repeat(6500))
+        .unwrap();
+    g.print(FOLLOW, false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "turn"]
+    );
+    assert!(
+        ContextUsage::from_body("openai-responses", &calls[1].1, None, 0).text_subtotal() > 128_000
+    );
+}
+
+#[tokio::test]
+async fn compact_replays_cleared_results_and_bounds_oversized_tool_history() {
+    use deepseek_code_core::db::{
+        message_repo::insert_tool_call,
+        session_store::settings::{Microcompact, MICROCOMPACT},
+    };
+    for saved in [true, false] {
+        let g = Gateway::open(Protocol::Native, "/v1", true).await;
+        let count = if saved { 12 } else { 40 };
+        let output = "result line\n".repeat(1000);
+        g.store.append(&g.id, "user", "Read the results.").unwrap();
+        let message = g.store.append(&g.id, "assistant", "Checking.").unwrap();
+        g.store
+            .db
+            .shard_sql(&g.id, |db| -> anyhow::Result<()> {
+                for i in 0..count {
+                    insert_tool_call(
+                        db,
+                        &format!("read-{i}"),
+                        &message,
+                        "Read",
+                        Some("{}"),
+                        Some(&output),
+                        false,
+                        i,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        g.store.append(&g.id, "assistant", "Received.").unwrap();
+        let shard = g.store.db.open_session(&g.id).unwrap();
+        if saved {
+            shard
+                .repository()
+                .set_preference(
+                    MICROCOMPACT,
+                    Some(&Microcompact {
+                        through: 0,
+                        cleared_results: 1,
+                        boundary: String::new(),
+                    }),
+                )
+                .unwrap();
+            g.print(FOLLOW, false).await;
+            g.print("/compact", false).await;
+        } else {
+            // Suppress the soft threshold; the rendered request really exceeds 128k.
+            shard
+                .write(|w| {
+                    w.set_setting(
+                        PREFERENCES,
+                        &Preferences {
+                            autocompact_off: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap();
+            let frames = g.sdk(FOLLOW).await;
+            assert!(frames.iter().any(|f| f["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Estimated request exceeds the context budget"))));
+        }
+        let calls = g.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let (kind, compact) = &calls[usize::from(saved)];
+        assert_eq!(kind, "compaction");
+        let outputs: Vec<_> = compact["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| item["output"].as_str().unwrap())
+            .collect();
+        assert_eq!(outputs.len(), count as usize);
+        let (_, path) = outputs[0].split_once("\noutput_file: ").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), output);
+        assert!(outputs.iter().rev().take(10).all(|text| **text == output));
+        if saved {
+            assert!(calls[0].1["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["output"] == outputs[0]));
+        } else {
+            assert!(
+                ContextUsage::from_body("openai-responses", compact, None, 0)
+                    .estimated_input_tokens
+                    .unwrap()
+                    <= 128_000
+            );
+            assert!(calls[1].1.to_string().contains(FOLLOW));
+        }
+    }
+}
+
+#[tokio::test]
+async fn overflow_reports_compact_usage_not_a_synthetic_main_window() {
+    let g = Gateway::open(Protocol::Native, "/v1", true).await;
+    g.print("Expect large compact usage.", false).await;
+    g.sdk(OVERFLOW).await;
+    let report = g.boundary();
+    assert_eq!(report.context_tokens_before, Some(312_554));
+    assert!(report.input_tokens_measured);
+    let label = "compaction input 312.6k → retained context ~";
+    assert!(report.statistics().contains(label));
+    assert!(report.notice().join("\n").contains(label));
 }
 
 #[tokio::test]
@@ -537,30 +705,13 @@ async fn compaction_accounting_matrix() {
                 let estimate = |body: &Value| {
                     ContextUsage::from_body(protocol.api(), body, None, 0).estimated_input_tokens
                 };
-                let before = if native {
-                    // Every case has a main turn. Its tools and system prompt are
-                    // absent from /compact, but included in the context estimate.
-                    let main = &calls.iter().find(|(kind, _)| kind == "turn").unwrap().1;
-                    let host = ContextUsage::from_body(protocol.api(), main, None, 0);
-                    let history = ContextUsage::from_body(protocol.api(), compact, None, 0);
-                    let compact_prompt = compact["instructions"].as_str().unwrap().len().div_ceil(3) as u64;
-                    let rows = if measured {
-                        31_000u64.saturating_sub(compact_prompt)
-                    } else {
-                        history.history.estimated_tokens
-                    };
-                    Some(
-                        rows + host.instructions.estimated_tokens
-                            + host.tools.estimated_tokens
-                            + host.output_schema.estimated_tokens,
-                    )
-                } else if measured {
+                let before = if measured {
                     Some(31_000)
                 } else {
                     estimate(compact)
                 };
                 assert!(before.is_some(), "{case}");
-                assert_eq!(report.input_tokens_measured, measured && !native, "{case}");
+                assert_eq!(report.input_tokens_measured, measured, "{case}");
                 assert_eq!(report.context_tokens_before, before, "{case}");
                 let (kind, body) = calls.last().unwrap();
                 assert_eq!(kind, "turn", "{case}");

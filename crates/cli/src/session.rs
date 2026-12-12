@@ -2902,7 +2902,8 @@ impl Session {
                         crate::compaction::notice(&format!("Could not save request attempt log: {log_error}"));
                     }
                     // Recovery errors must reach the same finalization as requests.
-                    match crate::session_commands::reactive_compact(self, completion.admitted_message.as_deref(), &mut turn, &compaction_gate, cli.output_format).await {
+                    let local_estimate = format!("{error:#}").contains("exceeds the configured context window");
+                    match crate::session_commands::reactive_compact(self, completion.admitted_message.as_deref(), &mut turn, &compaction_gate, cli.output_format, local_estimate).await {
                         Ok(None) => {
                             recovery_requests.clear();
                             Err(error)

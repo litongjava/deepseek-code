@@ -333,10 +333,23 @@ fn assert_pressure_fragments<'a>(
     assert!(!native.to_string().contains("You are deepseek code"));
     assert!(!native.to_string().contains("# Working environment"));
 
-    let fragmented = summary_prompt(&calls[0]).starts_with("Summarize this consecutive fragment");
+    let input = calls[0]["input"].as_array().unwrap();
+    let typed = input.len() > 1;
+    let fragmented =
+        !typed && summary_prompt(&calls[0]).starts_with("Summarize this consecutive fragment");
     let (fragments, remaining) = calls.split_at(if fragmented { 2 } else { 1 });
     let mut cut = String::new();
     for post in fragments {
+        if typed {
+            assert_eq!(post["stream"], true);
+            let (instruction, rows) = input.split_last().unwrap();
+            assert!(instruction
+                .to_string()
+                .contains("Completed / Verified / Remaining / Not done"));
+            assert_eq!(native["input"].as_array().unwrap(), rows);
+            cut = post["input"].to_string();
+            continue;
+        }
         let text = summary_prompt(post);
         assert!(!text.contains("You are deepseek code"));
         assert!(!text.contains("# Working environment"));
@@ -874,19 +887,8 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
         committed.context_tokens_after,
         rest.estimated_input_tokens.map(|n| n + 77)
     );
-    let main_overhead = rest
-        .instructions
-        .estimated_tokens
-        .saturating_add(rest.tools.estimated_tokens)
-        .saturating_add(rest.output_schema.estimated_tokens);
-    assert!(
-        main_overhead > 0
-            && committed
-                .context_tokens_before
-                .is_some_and(|before| before >= main_overhead),
-        "native compaction before ({:?}) should include main-turn overhead ({main_overhead})",
-        committed.context_tokens_before
-    );
+    assert_eq!(committed.context_tokens_before, Some(150));
+    assert!(committed.input_tokens_measured);
     assert_eq!(
         notices
             .iter()
@@ -903,6 +905,12 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
             .unwrap();
     assert_eq!(compact["trigger"], "auto");
     assert_eq!(compact["completed"], true);
+    assert_eq!(
+        compact["before_estimate_basis"],
+        "transcript_before_rendering"
+    );
+    assert_eq!(compact["compaction_input_tokens"], 150);
+    assert!(compact["compaction_input_estimated_tokens"].is_number());
     assert_eq!(compact["request_sequences"], json!([1]));
     assert_eq!(compact["after_native_content"]["items"], window());
     let meta_path = std::fs::read_dir(&records)
@@ -1482,7 +1490,7 @@ async fn base64_model_boundary_native_compaction_projects_stored_protocol_result
         assert_eq!(line.split_once(']').unwrap().0, number.to_string());
         assert_eq!(std::fs::read_to_string(file).unwrap(), raw);
     }
-    assert!(items.iter().any(|i| i["output"] == ordinary));
+    assert!(items.iter().any(|i| i["output"] == "ordinary"));
     server.abort();
     let _ = server.await;
 }
@@ -1662,7 +1670,10 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             .expect("saved Read output");
         assert_eq!(std::fs::read_to_string(path)?, old);
         assert_eq!(output("failed"), failed);
-        assert_eq!(output("hook-failure"), hook_failure);
+        let failure = output("hook-failure");
+        assert!(failure.starts_with("Exit code: 42\nStderr:\nmissing dependency "));
+        assert_eq!(failure.matches("trace").count(), 200);
+        assert!(failure.ends_with("PostToolUseFailure context: inspect dependency"));
         assert!(output("status-data").contains("use ContextSearch"));
         assert_eq!(output("interrupted"), UNFINISHED_TOOL_RESULT);
         assert_eq!(output("recent"), recent);

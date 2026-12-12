@@ -320,13 +320,6 @@ impl ToolLoopExecutor {
         } else {
             None
         };
-        // Freeze the physical selection before rendering the standalone live
-        // window. Its durable message/result cursors can split a single turn.
-        if let Some(snapshot) = snapshot {
-            let end = cut.as_ref().map_or(messages.len(), |cut| cut.prefix_len);
-            snapshot.rows.extend_from_slice(&messages[..end]);
-            snapshot.protected_input = protected.map(|index| index.min(end));
-        }
         // Keep normal turns prefix-stable for Prompt Cache: only replay an
         // already-persisted microcompact cursor here; advancing microcompact is
         // reserved as a fallback when full/summary compaction fails.
@@ -336,6 +329,13 @@ impl ToolLoopExecutor {
                 boundary.as_deref(),
                 &mut messages,
             )?;
+        }
+        // Freeze the same result views as the live window. The cursor changes
+        // content, not the physical row indexes used by the cut.
+        if let Some(snapshot) = snapshot {
+            let end = cut.as_ref().map_or(messages.len(), |cut| cut.prefix_len);
+            snapshot.rows.extend_from_slice(&messages[..end]);
+            snapshot.protected_input = protected.map(|index| index.min(end));
         }
         let microcompact_changed = false;
         self.protected_input = protected;
@@ -432,26 +432,29 @@ impl ToolLoopExecutor {
     }
 
     fn window_input_tokens<M: serde::Serialize>(&self, rows: &[M]) -> Option<u64> {
-        let wire = self
-            .build_history_wire(
-                rows,
-                self.prepare_request().ok()?,
-                self.response_schema.as_ref(),
-            )
-            .ok()?;
+        self.window_usage(rows).ok()?.estimated_input_tokens
+    }
+
+    fn window_usage<M: serde::Serialize>(
+        &self,
+        rows: &[M],
+    ) -> Result<super::super::request_context::ContextUsage> {
+        let wire =
+            self.build_history_wire(rows, self.prepare_request()?, self.response_schema.as_ref())?;
         let native = self
             .messages
             .iter()
             .filter_map(|row| row.get("provider_content"))
             .find(|native| native["compaction"] == true);
-        super::super::request_context::ContextUsage::with_native_window(
-            &wire.api,
-            &wire.body,
-            self.provider.model.context_window,
-            self.max_tokens,
-            native,
+        Ok(
+            super::super::request_context::ContextUsage::with_native_window(
+                &wire.api,
+                &wire.body,
+                self.provider.model.context_window,
+                self.max_tokens,
+                native,
+            ),
         )
-        .estimated_input_tokens
     }
 
     pub(in crate::native_engine) fn retained_input_tokens(&self) -> Option<u64> {
@@ -1032,11 +1035,20 @@ impl ToolLoopExecutor {
         } else {
             let mut rows = canonical;
             if self.in_flight_window.is_none() {
-                self.preview_large_results(&mut rows)?;
+                self.render_history(&mut rows)?;
             }
             multimodal::normalize_rows(&mut rows)?;
             let compact_instructions = format!("{focus}\n\n{STATE_INSTRUCTIONS}");
-            let mut result = native::generate(
+            // A previous request may have fitted older results only in memory.
+            // Do not expand those logs past the budget when rebuilding a cut.
+            if let Some(window) = self.provider.model.context_window {
+                let capacity = (window as usize)
+                    .saturating_sub(TokenCounter::estimate_text(&compact_instructions) as usize);
+                if TokenCounter::estimate(&rows) > capacity {
+                    self.fit_tool_results(&mut rows, capacity);
+                }
+            }
+            let result = native::generate(
                 &rows,
                 shard.id(),
                 &self.provider,
@@ -1045,48 +1057,13 @@ impl ToolLoopExecutor {
                 options.clone(),
             )
             .await;
-            // The main header is only for local accounting on native success.
-            // A fallback request must not replay it as system/developer content.
-            if result.is_err() {
-                prepared.system_prompt = None;
+            // CompactionWire already captured the actual compact POST. Never
+            // add the main request's omitted header to its reported usage.
+            if let Ok(generated) = result {
+                return Ok(generated);
             }
+            prepared.system_prompt = None;
             let wire = self.build_history_wire(&rows, prepared, None)?;
-            if has_main_turn {
-                if let Ok(generated) = &mut result {
-                    // `/responses/compact` omits the main turn's system/developer
-                    // prompt, tools schema, and output schema, whereas
-                    // `retained_compaction_tokens` measures the full continuation
-                    // request. Reconcile `before` to the same full-request basis.
-                    let wire_usage =
-                        super::super::request_context::ContextUsage::with_native_window(
-                            &wire.api,
-                            &wire.body,
-                            self.provider.model.context_window,
-                            self.max_tokens,
-                            rows.iter()
-                                .filter_map(|row| row.get("provider_content"))
-                                .find(|native| native["compaction"] == true),
-                        );
-                    let main_overhead = wire_usage
-                        .instructions
-                        .estimated_tokens
-                        .saturating_add(wire_usage.tools.estimated_tokens)
-                        .saturating_add(wire_usage.output_schema.estimated_tokens);
-                    if let Some(measured) = generated.input.measured.take() {
-                        let compact_prompt =
-                            super::super::token_counter::TokenCounter::estimate_text(
-                                &compact_instructions,
-                            );
-                        generated.input.estimated = Some(
-                            measured
-                                .saturating_sub(compact_prompt)
-                                .saturating_add(main_overhead),
-                        );
-                    } else if wire_usage.estimated_input_tokens.is_some() {
-                        generated.input.estimated = wire_usage.estimated_input_tokens;
-                    }
-                }
-            }
             (rows, wire, Some(result))
         };
         let summary = async {
@@ -1238,6 +1215,38 @@ impl ToolLoopExecutor {
         Ok(changed)
     }
 
+    // CLI admission already applied the configured threshold. Only enforce the
+    // hard budget here, using the same transport basis on both sides of a delta.
+    fn cli_output_budget<M: serde::Serialize>(
+        &self,
+        shard: &crate::db::session_store::SessionDb,
+        window: &[M],
+        context: u32,
+    ) -> Result<u32> {
+        let previous = crate::services::context_usage::last_request_for(
+            shard,
+            shard.id(),
+            self.context_boundary_id.as_deref(),
+            &self.model_selector,
+            Some(&self.provider.provider.id),
+        )?;
+        // Opaque items can make a full estimate unavailable. Compare both
+        // text subtotals instead of discarding the provider's measurement.
+        let wire = self.window_usage(window)?.text_subtotal();
+        let estimated = previous
+            .filter(|last| last.status == "completed")
+            .and_then(|last| {
+                let reported = last.reported_input_tokens.filter(|&n| n > 0)?;
+                let baseline = last.usage?.text_subtotal();
+                Some(reported.saturating_add(wire.saturating_sub(baseline)))
+            })
+            .unwrap_or(wire);
+        let remaining = u64::from(context).saturating_sub(estimated);
+        anyhow::ensure!(remaining >= u64::from(self.max_tokens.min(4096)),
+            "Estimated input ({estimated}) plus output budget ({}) exceeds the configured context window ({context}); compact the conversation or lower max output tokens", self.max_tokens);
+        Ok(self.max_tokens.min(remaining as u32))
+    }
+
     // A live window can refresh its durable prefix. A summary already owns
     // a snapshot, possibly cut before a queued input or at a partial boundary.
     // Return true whenever the live conversation must adopt the refreshed window.
@@ -1257,6 +1266,14 @@ impl ToolLoopExecutor {
         // already took the stricter uncompressed-capacity path above.
         let mid_turn_managed = mid_turn_managed || !gate.may_start();
         let model = &self.provider.model;
+        if gate.first_iteration() && self.standalone_frontend && self.parent_message_id.is_some() {
+            if let (Some(context), Some(ExecutorHistory::Session(shard))) =
+                (model.context_window, &self.executor_history)
+            {
+                self.max_tokens = self.cli_output_budget(shard, window, context)?;
+                return Ok(false);
+            }
+        }
         let limit = model
             .context_window
             .map(|n| (n as f64 * 0.90) as usize)

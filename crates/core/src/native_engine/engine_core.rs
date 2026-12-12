@@ -625,6 +625,12 @@ impl QueryEngine {
         if crate::services::compaction::native::has_foreign_window(&history, &provider) {
             (history, boundary) =
                 shard.read(|r| r.readable_history_before(&provider.provider.api_format, before))?;
+        } else {
+            crate::services::compaction::replay_saved_microcompact(
+                &shard,
+                boundary.as_deref(),
+                &mut history,
+            )?;
         }
         let native = crate::services::compaction::native::supports(&provider);
         self.generate_replay_compaction(
@@ -2161,7 +2167,10 @@ impl QueryEngine {
         if max_tokens == 0 {
             anyhow::bail!("max_tokens must be positive");
         }
-        if let Some(context) = provider.model.context_window {
+        // The CLI admits a durable transcript, not a model request. Check its
+        // budget in replay_window, after rendering tool previews and reminders.
+        let cli_turn = standalone_frontend && request.assistant_message_id.is_some();
+        if let Some(context) = provider.model.context_window.filter(|_| !cli_turn) {
             let estimated =
                 crate::native_engine::token_counter::TokenCounter::estimate(&request.messages)
                     as u64;

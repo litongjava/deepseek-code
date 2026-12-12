@@ -73,6 +73,10 @@ impl AutoCompactionGate {
         self.state().iteration = iteration;
     }
 
+    pub(crate) fn first_iteration(&self) -> bool {
+        self.state().iteration == 0
+    }
+
     pub fn may_start(&self) -> bool {
         self.state().may_start()
     }
@@ -589,12 +593,15 @@ impl CompactionResult {
     }
 
     pub fn notice(&self) -> Vec<String> {
-        completion_notice(
-            self.summarized_messages,
-            self.context_tokens_before,
-            self.context_tokens_after,
-            self.summary_tokens,
-            self.duration_ms,
+        completion_lines(
+            completion_statistics(
+                format!("{} messages summarized", self.summarized_messages),
+                if self.input_tokens_measured { "" } else { "~" },
+                self.context_tokens_before,
+                self.context_tokens_after,
+                self.summary_tokens,
+                self.duration_ms,
+            ),
             self.summary_path.as_deref(),
             self.export_error.as_deref(),
         )
@@ -656,8 +663,7 @@ pub fn completion_notice(
     summary_path: Option<&str>,
     export_error: Option<&str>,
 ) -> Vec<String> {
-    let mut lines = vec![
-        TRANSCRIPT_NOTICE.to_owned(),
+    completion_lines(
         completion_statistics(
             format!("{summarized} messages summarized"),
             "",
@@ -666,7 +672,17 @@ pub fn completion_notice(
             summary,
             duration_ms,
         ),
-    ];
+        summary_path,
+        export_error,
+    )
+}
+
+fn completion_lines(
+    statistics: String,
+    summary_path: Option<&str>,
+    export_error: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![TRANSCRIPT_NOTICE.to_owned(), statistics];
     if let Some(path) = summary_path {
         lines.push("Summary saved to:".into());
         lines.push(path.to_owned());
@@ -688,7 +704,7 @@ fn completion_statistics(
     let mut details = format!("{count};  ");
     if let (Some(before), Some(after)) = (before, after) {
         details.push_str(&format!(
-            "context {before_prefix}{} → ~{}",
+            "compaction input {before_prefix}{} → retained context ~{}",
             format_tokens(before),
             format_tokens(after)
         ));
@@ -2318,7 +2334,7 @@ mod notice_tests {
             complete,
             [
                 "The original transcript remains in /history.",
-                "24 messages summarized;  context 298.4k → ~15.9k (2.1k summary) · took 31s",
+                "24 messages summarized;  compaction input 298.4k → retained context ~15.9k (2.1k summary) · took 31s",
             ]
         );
         let no_before = completion_notice(24, None, Some(15_900), Some(2_100), 31_000, None, None);
@@ -2329,7 +2345,7 @@ mod notice_tests {
             completion_notice(24, Some(298_400), Some(15_900), None, 31_000, None, None);
         assert_eq!(
             no_summary[1],
-            "24 messages summarized;  context 298.4k → ~15.9k · took 31s"
+            "24 messages summarized;  compaction input 298.4k → retained context ~15.9k · took 31s"
         );
         let saved = completion_notice(
             2,
@@ -2344,7 +2360,7 @@ mod notice_tests {
             saved,
             [
                 "The original transcript remains in /history.",
-                "2 messages summarized;  context 1.0k → ~500 (200 summary) · took 1m 5s",
+                "2 messages summarized;  compaction input 1.0k → retained context ~500 (200 summary) · took 1m 5s",
                 "Summary saved to:",
                 "/tmp/a b/2026.md",
                 "Summary export failed: read-only",

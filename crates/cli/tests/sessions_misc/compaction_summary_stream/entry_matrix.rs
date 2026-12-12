@@ -5,6 +5,7 @@ use axum::{
 };
 
 const BASH_OUTPUT: &str = r#"{"stdout":"I56_STDOUT","stderr":"I56_STDERR","exit_code":0}"#;
+const BASH_PREVIEW: &str = "stdout:\nI56_STDOUT\nStderr:\nI56_STDERR";
 const CURRENT: &str = "I56_PROTECTED_INPUT";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +59,9 @@ async fn respond(
     let main_before = state.main;
     if kind == "main" {
         state.main += 1;
+        if main_before == 0 && matches!(state.case, Some(Case::Snapshot(Entry::ProtectedPrefix))) {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "input rejected").into_response();
+        }
     }
     if matches!(state.case, Some(Case::RejectedAfterRecovery)) {
         if kind == "native" && main_before == 9 {
@@ -302,14 +306,14 @@ async fn run_case(case: Case) {
             assert_eq!(boundaries, 1);
             assert_eq!(
                 order[0] == "main",
-                entry == Entry::MidTurn,
+                matches!(entry, Entry::MidTurn | Entry::ProtectedPrefix),
                 "{case:?} {order:?}"
             );
             assert_eq!(
                 calls.main,
                 match entry {
                     Entry::Manual => 0,
-                    Entry::MidTurn => 2,
+                    Entry::MidTurn | Entry::ProtectedPrefix => 2,
                     _ => 1,
                 }
             );
@@ -321,7 +325,7 @@ async fn run_case(case: Case) {
             for (_, input) in native {
                 assert_eq!(
                     bash_output(input).as_deref(),
-                    Some(BASH_OUTPUT),
+                    Some(BASH_PREVIEW),
                     "{case:?} native"
                 );
             }
@@ -329,7 +333,7 @@ async fn run_case(case: Case) {
                 .iter()
                 .filter_map(|(_, input)| bash_output(input))
                 .collect();
-            assert_eq!(outputs, [BASH_OUTPUT], "{case:?} fallback");
+            assert_eq!(outputs, [BASH_PREVIEW], "{case:?} fallback");
             if entry == Entry::ProtectedPrefix {
                 assert!(calls
                     .posts

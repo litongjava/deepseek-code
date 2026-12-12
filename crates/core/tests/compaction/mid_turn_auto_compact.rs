@@ -669,7 +669,7 @@ async fn openai_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
         "{notice}"
     );
     assert!(
-        notice.contains("context ") && notice.contains("→ ~"),
+        notice.contains("compaction input ") && notice.contains("→ retained context ~"),
         "{notice}"
     );
     assert!(notice.contains("Summary saved to:"), "{notice}");

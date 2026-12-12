@@ -378,7 +378,7 @@ mod tests {
             lines,
             [
                 "The original transcript remains in /history.",
-                "2 messages summarized;  context 298.4k → ~15.9k (2.1k summary) · took 1m 5s",
+                "2 messages summarized;  compaction input ~298.4k → retained context ~15.9k (2.1k summary) · took 1m 5s",
                 "Summary saved to:",
                 "/tmp/a b/2026.md",
             ]
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(
             output.lines().collect::<Vec<_>>(),
             [
-                "● 2 transcript records compacted;  context ~298.4k → ~15.9k (2.1k summary) · took 1m 5s. The original transcript remains in /history.",
+                "● 2 transcript records compacted;  compaction input ~298.4k → retained context ~15.9k (2.1k summary) · took 1m 5s. The original transcript remains in /history.",
                 "  ⎿  /tmp/a b/2026.md",
                 super::rule_line(179).as_str(),
                 "## Summary",
