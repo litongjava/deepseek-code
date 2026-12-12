@@ -667,6 +667,77 @@ mod windows_tests {
         h.shutdown().await;
     }
 
+    async fn start_detached_shell(h: &mut Harness) -> u32 {
+        h.turn(
+            "bypass",
+            vec![(
+                "detach",
+                "Bash",
+                json!({"shell":"powershell","command":"[Threading.Thread]::Sleep(60000)","detach":true}),
+            )],
+        )
+        .await;
+        let result = h.result("detach");
+        let pid = result["pid"].as_u64().unwrap() as u32;
+        h.cleanup.add(pid);
+        assert_eq!(result["isolated"], true, "{result}");
+        assert!(!h.cleanup.exited(pid));
+        pid
+    }
+
+    #[tokio::test]
+    async fn detached_shell_survives_worker_shutdown() {
+        let mut h = Harness::new().await;
+        let pid = start_detached_shell(&mut h).await;
+        h.shutdown().await;
+        assert!(!h.cleanup.exited(pid));
+        h.cleanup.terminate(pid).unwrap();
+        h.wait_exited(pid).await;
+    }
+
+    #[tokio::test]
+    async fn detached_shell_survives_forced_cancel_but_managed_shell_exits() {
+        use deepseek_code_core::services::background_sessions as jobs;
+
+        let mut h = Harness::new().await;
+        let detached = start_detached_shell(&mut h).await;
+        h.turn(
+            "bypass",
+            vec![(
+                "managed",
+                "Bash",
+                json!({
+                    "shell":"powershell", "run_in_background":true,
+                    "command":"[IO.File]::WriteAllText((Join-Path $pwd 'managed.pid'), [string]$PID); [Threading.Thread]::Sleep(60000)"
+                }),
+            )],
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let managed = loop {
+            let pid = std::fs::read_to_string(h.workspace.join("managed.pid")).unwrap_or_default();
+            if let Ok(pid) = pid.parse::<u32>() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "{:?}", h.result("managed"));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        h.cleanup.add(managed);
+        assert!(!h.cleanup.exited(managed));
+
+        // Publish without dispatching so the engine cannot acknowledge cancellation.
+        let id = uuid::Uuid::new_v4().to_string();
+        worker::begin_job(&h.host, &id, "unresponsive turn").unwrap();
+        jobs::cancel(&h.data, &id).unwrap();
+        h.wait_exited(h.host.supervisor_pid.unwrap()).await;
+        h.wait_exited(h.host.child_pid.unwrap()).await;
+        assert_eq!(jobs::get(&h.data, &id).unwrap().status, "cancelled");
+        h.wait_exited(managed).await;
+        assert!(!h.cleanup.exited(detached));
+        h.cleanup.terminate(detached).unwrap();
+        h.wait_exited(detached).await;
+    }
+
     #[tokio::test]
     async fn model_conpty_owner_hard_exit_kills_gate_shell_and_descendant() {
         if !has_pwsh() {
