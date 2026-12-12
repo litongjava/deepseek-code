@@ -4,8 +4,9 @@ use std::path::Path;
 
 fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
     static CONSTRUCTOR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let constructors = CONSTRUCTOR
-        .get_or_init(|| Regex::new(r"\b(?:Command|CommandBuilder)::new\s*\(\s*").unwrap());
+    let constructors = CONSTRUCTOR.get_or_init(|| {
+        Regex::new(r"\b(?:(?:Command|CommandBuilder)::new|Exec::cmd)\s*\(\s*").unwrap()
+    });
     let mut hits = Vec::new();
     static SELF_EXE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let self_exe = SELF_EXE.get_or_init(|| Regex::new(r"\bcurrent_exe\s*\(").unwrap());
@@ -54,6 +55,20 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             continue;
         }
         let launch = &body[constructor.end()..];
+        if file == "brush_shell.rs" && name == "dispatch_applet" {
+            // Only the registered utility's argv may follow the fixed applet role.
+            let argv = launch.split_whitespace().collect::<String>();
+            if constructors.find_iter(body).count() != 1
+                || calls.find_iter(launch).count() != 2
+                || !argv.starts_with(concat!(
+                    "std::env::current_exe()?).arg0(name).arg(APPLET_SUBCOMMAND)",
+                    ".args(args.iter().cloned());"
+                ))
+            {
+                hits.push(name);
+            }
+            continue;
+        }
         if file == "cua_commands.rs" && name == "install_macos_helper" {
             // current_exe is copied, not launched. Check every executable,
             // including any added after the first launchctl invocation.
@@ -171,7 +186,7 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("im_commands.rs", "restart_daemon" | "relaunch_im_run")
             // Internal brush roles run shell commands and bundled utilities.
             | ("mod.rs", "tool_bash_async")
-            | ("brush_shell.rs", "execute")
+            | ("brush_shell.rs", "execute" | "dispatch_applet")
             // PATH shims that re-enter the read-only `tool` subcommand.
             | ("brush_shell.rs", "ensure_non_brush_tool_shims")
             // Locates the packaged OCR worker and models beside the binary.
@@ -236,6 +251,7 @@ fn renamed_workflow_prompt_requires_origin_builder() {
 fn dcl_prompt_launches_require_the_origin_builder() {
     for mutation in [
         r#"Command::new(std::env::current_exe()?).args(["-p", text]).spawn()"#,
+        r#"subprocess::Exec::cmd(std::env::current_exe()?).args(["-p", text]).join()"#,
         r#"let binary = std::env::current_exe()?; Command::new(binary).args([task]).spawn()"#,
         r#"Command::new("dcl").arg("--print").arg("hello").spawn()"#,
         r#"Command::new(std::env::current_exe()?).arg("hello").spawn()"#,
@@ -255,6 +271,12 @@ fn dcl_prompt_launches_require_the_origin_builder() {
     assert_ne!(mutated, headless);
     assert!(!bypasses("headless.rs", &mutated).is_empty());
     for (file, source, from, to) in [
+        (
+            "brush_shell.rs",
+            include_str!("../../src/tools/brush_shell.rs"),
+            ".arg(APPLET_SUBCOMMAND)",
+            r#".arg("--print")"#,
+        ),
         (
             "im_commands.rs",
             include_str!("../../../cli/src/im_commands.rs"),
