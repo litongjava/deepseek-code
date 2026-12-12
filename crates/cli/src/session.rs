@@ -1512,6 +1512,7 @@ impl Session {
         if !std::mem::take(&mut self.lifecycle_owned) {
             return;
         }
+        self.binding.close_model_transport(&self.id);
         let context = self.hook_service_context();
         for warning in crate::hook_progress::during(
             &self.id,

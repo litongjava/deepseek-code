@@ -2340,6 +2340,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "hyper 1.10.1",
+ "hyper-util",
  "ignore",
  "image",
  "jsonschema",

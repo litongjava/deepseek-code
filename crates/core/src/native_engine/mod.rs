@@ -28,6 +28,7 @@ mod file_state;
 mod utf8_stream;
 mod stream_retry;
 mod model_http;
+mod codex_websocket;
 
 pub use engine_core::{ExecutorWait, NativeEngine};
 

@@ -53,6 +53,8 @@ impl CompactionWire {
 
 #[derive(Clone, Debug, Default)]
 pub struct RequestOptions {
+    pub(super) codex_pool: std::sync::Arc<super::codex_websocket::Pool>,
+    pub(super) settings_root: Option<std::path::PathBuf>,
     pub(crate) compaction_wire: Option<CompactionWire>,
     pub(crate) compaction_metrics: Option<super::compaction_metrics::MetricsStore>,
     pub(crate) suggestion_guard: Option<(
@@ -83,6 +85,7 @@ impl RequestOptions {
 
     pub fn from_root(root: &std::path::Path, session: Option<&str>, purpose: &str) -> Self {
         let mut options = Self::for_session(session).with_purpose(purpose);
+        options.settings_root = Some(root.into());
         if session.is_some() && super::request_recording::Policy::default().enabled_at(root) {
             options.recording = Some(super::request_recording::RecordingContext {
                 root: root.into(),
@@ -100,6 +103,7 @@ impl RequestOptions {
         let mut options = Self::for_session(session).with_purpose(purpose);
         let Some(session) = session else { return (options,None) };
         let (policy, parent) = db.recording_policy_and_parent(session);
+        options.settings_root = Some(db.recording_root().into());
         if policy.unwrap_or_default().enabled_at(db.recording_root()) {
             if purpose=="main" && parent.is_some() {options.purpose="subagent".into();}
             options.recording = Some(super::request_recording::RecordingContext {

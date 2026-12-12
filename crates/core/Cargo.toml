@@ -25,6 +25,8 @@ jsonschema = { version = "0.33", default-features = false }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls", "blocking", "gzip", "brotli", "deflate"], default-features = false }
 hyper = "1"
+# Use the same HTTP(S) proxy and NO_PROXY matching as reqwest.
+hyper-util = { version = "0.1", features = ["client-proxy"] }
 # Match reqwest's TLS backend so retry policy can inspect typed TLS failures.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }
