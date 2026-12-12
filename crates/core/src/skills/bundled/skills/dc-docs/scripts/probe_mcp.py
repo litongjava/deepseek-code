@@ -2,8 +2,8 @@
 """Probe a stdio MCP server: initialize, tools/list, optional tools/call.
 
 Standard library only. Example:
-  python probe_mcp.py --command D:/bin/aoci.exe --arg mcp
-  python probe_mcp.py --command D:/bin/aoci.exe --arg mcp --call aoci_header
+  python probe_mcp.py --command D:/tools/my-mcp-server.exe --arg mcp
+  python probe_mcp.py --command D:/tools/my-mcp-server.exe --arg mcp --call my_tool
 """
 
 import argparse

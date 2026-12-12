@@ -735,20 +735,20 @@ mod startup_reminder_tests {
             "empty lists should have no bullet line: {zero}"
         );
 
-        let one = super::startup_loaded_summary(&["aoci".into()], &["dc-docs".into()], 80);
+        let one = super::startup_loaded_summary(&["filesystem".into()], &["dc-docs".into()], 80);
         assert!(one.contains("1 mcp loaded"), "{one}");
-        assert!(one.contains("- aoci"), "{one}");
+        assert!(one.contains("- filesystem"), "{one}");
         assert!(one.contains("1 skill loaded"), "{one}");
         assert!(one.contains("- dc-docs"), "{one}");
 
         let many_skills: Vec<String> = (1..=8).map(|i| format!("skill-name-{i}")).collect();
         let multi = super::startup_loaded_summary(
-            &["aoci".into(), "browser".into()],
+            &["filesystem".into(), "browser".into()],
             &many_skills,
             40,
         );
         assert!(multi.contains("2 mcps loaded"), "{multi}");
-        assert!(multi.contains("aoci, browser"), "{multi}");
+        assert!(multi.contains("filesystem, browser"), "{multi}");
         assert!(multi.contains("8 skills loaded"), "{multi}");
         for name in &many_skills {
             assert!(multi.contains(name), "missing {name} in:\n{multi}");
