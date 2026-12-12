@@ -148,6 +148,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 3. 完成与下一轮准入交接。`persistent_worker` 只对本宿主已准入且持久记录证明已完成的一轮等待释放事件；真正运行中的一轮立即拒绝，等待超时返回未提交且不排队、不重放。`admission_tests` 共 4 项，其中 2 项使用暂停时钟（旧实现 25 x 10 ms 窗口后仍必须继续等待；超时后不写入、不启动第二轮）；另 2 项是同步状态与身份断言。真实协议路径由 `turns_submitted_right_after_completion_are_admitted` 连续 3 轮覆盖，它不强制收尾窗口，因此不是该竞态的确定性复现。
 4. 收到前台任务发布回复后，客户端在发送启动确认前断开。令 worker 的文件描述符软限制为零，收到取消失败的回复后恢复；再用悬空的 `cancel` 符号链接覆盖持续写失败。检查任务分别以 `cancelled`、`failed` 结束，`active.json` 消失，断开的提示产生零模型请求。用新的 `dcl --resume` 终端提交普通提示并确认完成。Linux 真实进程用例为 `resume_after_ungranted_submit_with_worker_emfile` 和 `resume_after_ungranted_submit_with_unwritable_cancel_marker`。另用 `resume_after_ungranted_submit_with_unwritable_completion` 阻止写入完成记录，检查 supervisor 在旧宿主退出后记录终态，新的 Worker 可继续提交。
 
+Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions detached_shell_survives`。在真实 Worker 中用 `Bash(detach: true)` 启动服务，检查 `isolated: true`，并通过固定进程句柄确认正常关闭和超时强制取消后服务仍存活，强制取消时同一 Worker 的托管命令已退出。最后由测试显式停止服务。外层宿主自设的 Job Object 不在此保证范围内。
+
 前台停止后的出口准入另跑 `cargo test --locked -p deepseek-code-core --lib foreground::tests::`。两个用例分别在独立进程覆盖模型 HTTP 发送和作业启动，验证没有安装前台策略的 worker 可运行、停止后拒绝、重新准入后旧作用域仍拒绝且新作用域可运行。
 
 ## 真实终端的测试方法

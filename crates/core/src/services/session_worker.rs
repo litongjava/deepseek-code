@@ -1544,7 +1544,7 @@ fn supervise(dir: &Path, worker: &mut Worker) -> Result<()> {
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
-        match crate::terminal::TerminalJob::assign(child.as_raw_handle()) {
+        match crate::terminal::TerminalJob::assign_worker(child.as_raw_handle()) {
             Ok(job) => job,
             Err(error) => {
                 let mut child = child;
@@ -1618,13 +1618,8 @@ fn supervise(dir: &Path, worker: &mut Worker) -> Result<()> {
                         if cancelling.as_ref().unwrap().1.elapsed() >= Duration::from_secs(2) {
                             #[cfg(windows)]
                             {
-                                use std::os::windows::process::CommandExt;
-                                let _ = Command::new("taskkill.exe")
-                                    .args(["/PID", &child.0.id().to_string(), "/T", "/F"])
-                                    .creation_flags(0x08000000)
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
+                                // taskkill /T follows parent PIDs even after a service left the job.
+                                let _ = child.1.terminate();
                             }
                             #[cfg(unix)]
                             {

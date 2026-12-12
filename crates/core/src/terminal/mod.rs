@@ -137,12 +137,27 @@ impl TerminalJob {
     }
 
     pub(crate) fn assign(handle: std::os::windows::io::RawHandle) -> Result<Self> {
+        Self::assign_inner(handle, false)
+    }
+
+    pub(crate) fn assign_worker(handle: std::os::windows::io::RawHandle) -> Result<Self> {
+        Self::assign_inner(handle, true)
+    }
+
+    fn assign_inner(
+        handle: std::os::windows::io::RawHandle,
+        allow_breakaway: bool,
+    ) -> Result<Self> {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::*;
         unsafe {
             let job = Self(CreateJobObjectW(None, None)?);
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if allow_breakaway {
+                // Only children requesting CREATE_BREAKAWAY_FROM_JOB may outlive the worker.
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            }
             SetInformationJobObject(
                 job.0,
                 JobObjectExtendedLimitInformation,
@@ -154,7 +169,7 @@ impl TerminalJob {
         }
     }
 
-    fn terminate(&self) -> Result<()> {
+    pub(crate) fn terminate(&self) -> Result<()> {
         unsafe {
             windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1)?;
         }
