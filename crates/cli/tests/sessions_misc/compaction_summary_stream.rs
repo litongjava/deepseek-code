@@ -322,12 +322,16 @@ async fn provider_context_rejection_keeps_the_pre_turn_compaction_failure() {
 }
 
 fn write_responses_fixture(paths: &RuntimePaths, base: &str) {
+    write_responses_fixture_with_window(paths, base, 64_000);
+}
+
+fn write_responses_fixture_with_window(paths: &RuntimePaths, base: &str, window: usize) {
     deepseek_code_core::data_layout::write_config_file(
         paths.data_dir.join("config/providers.json"),
         json!([{"id":"local","name":"Local","builtin_id":"openai","api_format":"openai",
             "base_url":base,"api_key":"fixture-only","enabled":true,
             "models":[{"id":"gpt-fixture","name":"Fixture","api":"openai-responses","enabled":true,
-                "context_window":64000,"max_tokens":1000,"supports_web_search":false}]}])
+                "context_window":window,"max_tokens":1000,"supports_web_search":false}]}])
         .to_string(),
     )
     .unwrap();
@@ -644,7 +648,8 @@ async fn manual_fallback_replays_the_same_twelve_read_results_as_native() {
     let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(temp.path(), "gpt-fixture", "local").unwrap();
-    write_responses_fixture(&paths, &base);
+    const WINDOW: usize = 128_000;
+    write_responses_fixture_with_window(&paths, &base, WINDOW);
     let seed = resumed_query(&paths, temp.path(), &id, "Inspect the fixture").await;
     assert!(
         seed.status.success(),
@@ -662,9 +667,11 @@ async fn manual_fallback_replays_the_same_twelve_read_results_as_native() {
                 .rev()
                 .find(|r| r.role == "assistant")
                 .unwrap();
-            // Large, but leaves the whole summary request room under the
-            // window next to the reminders every request carries.
-            update_message_content(db, &assistant.id, &"a".repeat(100_000))?;
+            // At three bytes per token, the assistant alone crosses the half-window
+            // microcompact threshold. Leave room for the full catalog and reminders
+            // below the 90% replay limit so we test typed replay, not JSON recovery.
+            let padding = "a".repeat(3 * (WINDOW / 2 + 1));
+            update_message_content(db, &assistant.id, &padding)?;
             for index in 0..12 {
                 let output = if index == 0 {
                     format!("REVIEW_OLD_TOOL {}", "x".repeat(1100))
