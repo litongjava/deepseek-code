@@ -998,7 +998,11 @@ impl ToolLoopExecutor {
             };
             (rows, wire, None)
         } else {
-            let mut rows = multimodal::normalize_messages(&canonical)?;
+            let mut rows = canonical;
+            if self.in_flight_window.is_none() {
+                self.preview_large_results(&mut rows)?;
+            }
+            multimodal::normalize_rows(&mut rows)?;
             // Durable rows lack the user-role host prefix used on main requests.
             // In-flight rows are already rendered, including this prefix.
             if self.in_flight_window.is_none() {

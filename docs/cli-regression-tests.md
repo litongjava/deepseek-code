@@ -884,6 +884,7 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 
 全部使用本地模拟接口和临时数据库，不发真实请求。
 
+- 轮前自动压缩：`cargo test --locked -p deepseek-code-cli --bin dcl --test sessions_misc -- pre_turn_context_uses_cached_input pre_turn_and_native_compaction_keep_the_taskget_preview`。最近同模型、同提供方、同边界的主请求输入（含缓存）为 133,591 时，状态栏和轮前判断都只加之后的增量，不因历史原文超过 206,400 就压缩。续接包含长 TaskGet 的历史，先发两次主请求，再手动 `/compact`，核对三次请求中同一工具的预览完全一致且数据库原文未变。`cargo test --locked -p deepseek-code-core --lib active_history` 验证同一消息内多步工具、缺少用量、切换配置及微压缩后的计数。
 - `cargo test --locked -p deepseek-code-core --test compaction -- mid_turn_auto_compact:: native_compaction::`：本地 Responses 网关模拟 429、503、400 和 401，逐次统计原生、文本摘要及主请求。核对 Retry-After 与退避时取消、单次边界提交、仍能装下时仅提示一次。连续 8 个工具迭代只在第 1、5 步用尽两条路径的预算，第 9 步恢复并提交一次。冷却中的每一步仍校验硬上限，超限立即报告状态码、/compact 恢复方法并保留工具结果。
 - `native_compaction::pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input`：核对两段文本摘要、合并、最终摘要和三次主请求的顺序。大 steer 到达后，若可压缩的前缀只有上次摘要及其提醒且整段仍能装下，网关收到零次额外压缩请求；后续切点包含第一次 Read 的完整结果和 steer，第二次 Read 保留在主请求。
 - `protected_exchange_must_fit_with_the_host_boundary_and_request_overhead` 用 96,000-token 的 Responses 网关检查同一跳过条件。最近一次 Read 与 steer 的消息行能装下，但指令、工具定义、输出 schema 及 1,000-token 输出预留使整次请求超限时，引擎在本地返回容量错误，网关只收到压缩后的第一次主请求。

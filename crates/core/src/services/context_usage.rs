@@ -88,6 +88,58 @@ pub fn latest_boundary_ms(db: &impl SessionAccess, session: &str) -> Result<Opti
     Ok(latest_boundary(db, session)?.and_then(|boundary| boundary.created_at_ms))
 }
 
+/// Prefer the provider's cache-inclusive input to the transport estimate.
+pub fn snapshot_input_tokens(snapshot: &Value) -> Option<u64> {
+    crate::request_usage::RequestTokens::from_snapshot(snapshot)
+        .input_including_cache()
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            snapshot["contextUsage"]["estimated_input_tokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+        })
+}
+
+/// Active message count and estimated occupancy for the next turn. The last
+/// main request already includes its prompt, tools and all prior tool results.
+pub fn active_history_tokens(
+    shard: &crate::db::session_store::SessionDb,
+    model: &str,
+    provider: &str,
+) -> Result<(usize, usize)> {
+    let repo = shard.repository();
+    let boundary = repo.context_boundary()?;
+    let snapshot = repo.matching_snapshot(|s| {
+        s["status"] == "completed"
+            && same_boundary(s, boundary.as_ref().map(|b| b.id.as_str()))
+            && same_configuration(s, model, Some(provider))
+    })?;
+    if let Some(snapshot) = snapshot {
+        let input = snapshot_input_tokens(&snapshot);
+        if let (Some(id), Some(tokens)) = (snapshot["id"].as_str(), input) {
+            let reply_bytes = snapshot["responseBlocks"].as_array().map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .map(str::len)
+                    .sum()
+            });
+            if let Some((count, bytes)) = repo.active_history_since(Some(id), reply_bytes)? {
+                return Ok((count, (tokens as usize).saturating_add(bytes.div_ceil(3))));
+            }
+        }
+    }
+    let (count, bytes) = repo.active_history_size()?;
+    if count == 1 && boundary.is_some() {
+        let store = crate::runtime::SessionStore::new(shard.scoped_stores().into());
+        if let Some(estimate) = estimate_history(&store, shard.id(), model, Some(provider))? {
+            return Ok((count, estimate.tokens as usize));
+        }
+    }
+    Ok((count, bytes.div_ceil(3)))
+}
+
 /// Last measured parent input, for a clearly labelled historical status fallback.
 pub fn last_reported_request(
     db: &impl SessionAccess,
@@ -274,6 +326,58 @@ mod tests {
         runtime::{RuntimePaths, SessionStore},
     };
     use serde_json::json;
+
+    #[test]
+    fn active_history_counts_only_the_last_step_and_its_visible_results() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(temp.path().join("data"))?;
+        let store = SessionStore::new(paths.open_database()?);
+        let id = store.create(temp.path(), "model", "provider")?;
+        let shard = store.db.open_session(&id)?;
+        store.append(&id, "user", "ask")?;
+        let answer = store.append(&id, "assistant", "earlier words\n\nend")?;
+        store.db.fixture_shard(&id, |db| -> Result<()> {
+            let snapshots = json!([
+                {"id":"a","providerId":"provider","model":"model","status":"completed",
+                 "normalizedUsage":{"input_uncached":90000}},
+                {"id":"b","providerId":"provider","model":"model","status":"completed",
+                 "contextUsage":{"estimated_input_tokens":2000},
+                 "responseBlocks":[{"type":"text","text":"end"}]},
+                {"id":"other","providerId":"provider","model":"model","status":"completed",
+                 "source":"web_search","normalizedUsage":{"input_uncached":90000}}
+            ]);
+            message_repo::save_request_snapshots(db, &answer, &snapshots)?;
+            for (n, request) in ["a", "b"].into_iter().enumerate() {
+                let call = format!("tool-{n}");
+                message_repo::insert_tool_call(
+                    db,
+                    &call,
+                    &answer,
+                    "TaskGet",
+                    Some("{}"),
+                    Some(&"line\n".repeat(50_000)),
+                    false,
+                    n as i64,
+                )?;
+                message_repo::set_tool_call_request_link(db, &call, Some(request), None)?;
+            }
+            Ok(())
+        })??;
+        let result = "TaskGet{}".len() + crate::performance::MODEL_TOOL_OUTPUT_BYTES;
+        assert_eq!(
+            active_history_tokens(&shard, "model", "provider")?,
+            (2, 2000 + ("end".len() + result).div_ceil(3))
+        );
+        // With no matching request, both results count, but not the raw logs.
+        let fallback = ("askearlier words\n\nend".len() + 2 * result).div_ceil(3);
+        for (model, provider) in [("other", "provider"), ("model", "other")] {
+            assert_eq!(
+                active_history_tokens(&shard, model, provider)?,
+                (2, fallback)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn last_request_is_session_local_and_missing_metadata_stays_unknown() {

@@ -231,6 +231,17 @@ impl SessionRepository<'_> {
     }
 
     pub fn active_history_size(&self) -> Result<(usize, usize)> {
+        self.active_history_since(None, None)?
+            .context("Missing active history")
+    }
+
+    /// Count all active messages, but only size the part not already included in
+    /// the request's input. A concurrent boundary change can remove the anchor.
+    pub(crate) fn active_history_since(
+        &self,
+        request: Option<&str>,
+        reply_bytes: Option<usize>,
+    ) -> Result<Option<(usize, usize)>> {
         use crate::services::compaction::microcompact::{
             CLEARED_TOOL_RESULT, MICROCOMPACT_MIN_CHARS,
         };
@@ -256,43 +267,70 @@ impl SessionRepository<'_> {
 
             let mut msg_query = c.prepare_cached(
                 "WITH boundary AS (SELECT sort_order,rowid AS sequence FROM deepseek_code_messages WHERE conversation_id=?1 AND is_compact_boundary=1 ORDER BY sort_order DESC,rowid DESC LIMIT 1)
-                 SELECT m.id, length(CAST(m.content AS BLOB))
+                 SELECT m.id, length(CAST(coalesce(m.model_content,m.content) AS BLOB)),
+                        (SELECT t.seq FROM deepseek_code_message_trajectory_requests t
+                         WHERE t.message_id=m.id AND t.request_id=?2)
                  FROM deepseek_code_messages m WHERE m.conversation_id=?1 AND (NOT EXISTS(SELECT 1 FROM boundary) OR
                      (m.sort_order,m.rowid)>=(SELECT sort_order,sequence FROM boundary))
                  ORDER BY m.sort_order ASC, m.rowid ASC",
             )?;
             let mut tool_query = c.prepare_cached(
-                "SELECT length(CAST(t.name AS BLOB)), coalesce(length(CAST(t.input AS BLOB)),0), coalesce(length(CAST(t.output AS BLOB)),0)
-                 FROM deepseek_code_tool_calls t WHERE t.message_id=?1
+                "SELECT length(CAST(t.name AS BLOB)), coalesce(length(CAST(t.input AS BLOB)),0),
+                        coalesce(length(CAST(coalesce(t.model_output,t.output) AS BLOB)),0),
+                        t.model_output IS NULL AND t.name != 'Read', t.request_id IS ?2
+                 FROM deepseek_code_tool_calls t WHERE t.message_id=?1 AND NOT EXISTS (
+                     SELECT 1 FROM deepseek_code_tool_call_origins o WHERE o.tool_call_id=t.id)
                  ORDER BY t.sort_order ASC, t.rowid ASC",
             )?;
 
-            let mut msg_rows = msg_query.query([id])?;
+            let mut msg_rows = msg_query.query((id, request))?;
             let (mut count, mut size, mut slot) = (0usize, 0usize, 0usize);
+            let mut reached = request.is_none();
             while let Some(row) = msg_rows.next()? {
-                let message_id: String = row.get(0)?;
-                let content_len: usize = row.get(1)?;
                 count += 1;
-                size = size.saturating_add(content_len);
-                let mut tool_rows = tool_query.query([&message_id])?;
+                let step: Option<i64> = row.get(2)?;
+                let anchor = step.is_some();
+                reached |= anchor;
+                if !reached && slot >= cleared_results {
+                    continue;
+                }
+                let message_id: String = row.get(0)?;
+                if reached {
+                    // Earlier narration in a multi-step assistant row was already
+                    // sent alongside the previous tool results.
+                    let content_len = match step {
+                        Some(seq) if seq > 0 => reply_bytes.unwrap_or(row.get(1)?),
+                        _ => row.get(1)?,
+                    };
+                    size = size.saturating_add(content_len);
+                }
+                let mut tool_rows = tool_query.query((&message_id, request))?;
                 while let Some(trow) = tool_rows.next()? {
+                    let cleared = slot < cleared_results;
+                    slot += 1;
+                    // A single assistant message can span many model requests.
+                    if !reached || (anchor && !trow.get::<_, bool>(4)?) {
+                        continue;
+                    }
                     let name_len: usize = trow.get(0)?;
                     let input_len: usize = trow.get(1)?;
                     let output_len: usize = trow.get(2)?;
-                    let effective_output =
-                        if slot < cleared_results && output_len > MICROCOMPACT_MIN_CHARS {
-                            cleared_len
-                        } else {
-                            output_len
-                        };
+                    let effective_output = if cleared && output_len > MICROCOMPACT_MIN_CHARS {
+                        cleared_len
+                    } else if trow.get::<_, bool>(3)? {
+                        // Ordinary results are previewed; Read and stored overrides
+                        // already have their own budgets. Never spill from a size query.
+                        output_len.min(crate::performance::MODEL_TOOL_OUTPUT_BYTES)
+                    } else {
+                        output_len
+                    };
                     size = size
                         .saturating_add(name_len)
                         .saturating_add(input_len)
                         .saturating_add(effective_output);
-                    slot += 1;
                 }
             }
-            Ok((count, size))
+            Ok(reached.then_some((count, size)))
         })
     }
 }

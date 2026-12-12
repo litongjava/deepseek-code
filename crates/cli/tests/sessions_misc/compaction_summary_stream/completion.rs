@@ -89,6 +89,9 @@ async fn reply(
         110_000
     } else if kind == "compaction" {
         31_000
+    } else if body.to_string().contains("threshold seed.") {
+        // The 10% trigger uses reported input, not the seed's byte length.
+        17_000
     } else {
         2000
     };
@@ -237,6 +240,74 @@ impl Drop for Gateway {
 }
 
 #[tokio::test]
+async fn pre_turn_and_native_compaction_keep_the_taskget_preview() {
+    use deepseek_code_core::db::message_repo::{get_tool_calls_for_message, insert_tool_call};
+    let g = Gateway::open(Protocol::Native, "/v1", true).await;
+    g.store.append(&g.id, "user", "Check the task.").unwrap();
+    let message = g.store.append(&g.id, "assistant", "").unwrap();
+    let raw = json!({"status":"completed","output":"task output line\n".repeat(13000)}).to_string();
+    g.store
+        .db
+        .shard_sql(&g.id, |db| {
+            insert_tool_call(
+                db,
+                "task",
+                &message,
+                "TaskGet",
+                Some("{}"),
+                Some(&raw),
+                false,
+                0,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    g.print("Summarize the task result.", false).await;
+    // The stored result exceeds 10% of the window, but the main request reported 2k.
+    g.store
+        .db
+        .open_session(&g.id)
+        .unwrap()
+        .write(|w| {
+            w.set_setting(
+                PREFERENCES,
+                &Preferences {
+                    autocompact_percent: Some(10.try_into().unwrap()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    g.print(FOLLOW, false).await;
+    g.print("/compact", false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "turn", "compaction"]
+    );
+    let mut outputs = calls.iter().map(|(_, body)| {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "task")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+    });
+    let preview = outputs.next().unwrap();
+    assert!(preview.len() <= 16_000 && preview.contains("Saved tool result"));
+    assert!(outputs.all(|text| text == preview));
+    let stored = g
+        .store
+        .db
+        .shard_sql(&g.id, |db| get_tool_calls_for_message(db, &message))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored[0].output.as_deref(), Some(raw.as_str()));
+}
+
+#[tokio::test]
 async fn schema_turn_compacts_as_free_text() {
     for (path, embedded) in [("/v1", false), ("/deepseek.com/v1", true)] {
         let gateway = Gateway::open(Protocol::Chat, path, true).await;
@@ -362,11 +433,11 @@ impl Gateway {
             return self.sdk(READ).await;
         }
         let seed = if entry == Entry::Threshold {
-            "threshold seed ".repeat(3400)
+            "Report a threshold seed."
         } else {
-            "Seed a completed turn.".into()
+            "Seed a completed turn."
         };
-        self.print(&seed, false).await;
+        self.print(seed, false).await;
         let mut frames = Vec::new();
         match entry {
             Entry::Print => self.print("/compact", false).await,
