@@ -1,5 +1,6 @@
 //! An admitted turn can lose a project root without moving or expanding the others.
 use super::*;
+use deepseek_code_core::{db::session_store::Stores, services::session_trust};
 use std::{fs, path::PathBuf};
 
 fn last_result(request: &Value) -> String {
@@ -153,20 +154,12 @@ async fn check(protocol: &'static str, case: Case) {
         }
     }
 
-    let db = rusqlite::Connection::open_with_flags(
-        data.join("global.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let mut query = db.prepare("SELECT f.path, f.trusted FROM deepseek_code_project_folders f
-        JOIN deepseek_code_conversations c ON c.project_id=f.project_id WHERE c.id=?1 ORDER BY f.sort_order").unwrap();
-    let saved = query
-        .query_map([id], |r| {
-            Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, bool>(1)?))
-        })
+    let saved = session_trust::inspect(&Stores::open(&data).unwrap(), id)
         .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
+        .folders
+        .into_iter()
+        .map(|folder| (PathBuf::from(folder.path), folder.trusted))
+        .collect::<Vec<_>>();
     assert_eq!(
         saved,
         expected.into_iter().map(|p| (p, true)).collect::<Vec<_>>()
