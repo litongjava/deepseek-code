@@ -491,6 +491,63 @@ async fn piped_input_stream_json_and_legacy_import_are_scriptable() {
 }
 
 #[tokio::test]
+async fn config_set_model_routes_print_to_the_saved_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let (url, fixture, task) = server(None, false).await;
+    let models = ["first-model", "gpt-6.3-astra"].map(|id| {
+        json!({
+            "id": id, "name": id, "enabled": true,
+            "supports_tools": true, "supports_streaming": true
+        })
+    });
+    let config = json!({"providers": [{
+        "id": "java-llm-proxy", "name": "Local mock", "provider_type": "openai",
+        "base_url": format!("{url}/v1"), "settings": {"apiKeyEnv": "CLAUDE_FIXTURE_KEY"},
+        "enabled": true, "is_default": false, "supports_web_search": false,
+        "models": models
+    }]});
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "model", "java-llm-proxy::gpt-6.3-astra"]);
+    let set = execute(cli).await;
+    let message = String::from_utf8_lossy(&set.stderr);
+    assert!(set.status.success(), "{message}");
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["--print", "Use the saved model"]);
+    let output = execute(cli).await;
+    assert!(
+        output.status.success(),
+        "{message}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    task.abort();
+    assert_eq!(
+        fixture.requests.lock().unwrap()[0]["model"],
+        "gpt-6.3-astra"
+    );
+    assert!(message.contains("Updated model: java-llm-proxy::gpt-6.3-astra"));
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "model", "java-llm-proxy::missing"]);
+    let rejected = execute(cli).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("gpt-6.3-astra"));
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "max_tokens", "4096"]);
+    let updated = execute(cli).await;
+    let message = String::from_utf8_lossy(&updated.stderr);
+    assert!(updated.status.success(), "{message}");
+    assert!(message.contains("CLI provider") && message.contains("not the current default model"));
+}
+
+#[tokio::test]
 async fn empty_stdin_and_malformed_config_fail_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");

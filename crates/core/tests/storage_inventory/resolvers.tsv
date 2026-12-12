@@ -127,6 +127,7 @@
 3	crates/core/src/db/session_store/owned.rs	select_session	select_session(id)
 1	crates/core/src/db/session_store/peers.rs	acquire_presence	open_session(id)
 1	crates/core/src/db/session_store/runtime.rs	projectless_sessions_resolve_their_private_workspace	open_session(&fixture.id)
+1	crates/core/src/db/session_store/runtime.rs	removed_add_dir_still_requires_trust_for_the_excluded_folder	open_session(&fixture.id)
 1	crates/core/src/db/session_store/runtime.rs	resume_code	open_session(id)
 1	crates/core/src/db/session_store/runtime.rs	resume_code_for_inspection	open_session(id)
 1	crates/core/src/db/session_store/state.rs	fresh_session	open_session(&id)

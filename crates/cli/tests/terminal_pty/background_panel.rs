@@ -82,6 +82,13 @@ async fn screen(
     screen_at(tty, 120, description, matches).await
 }
 
+/// A read can end inside a synchronized update. A real terminal shows nothing
+/// of that frame until it closes, so its rows must not be checked yet.
+fn frame_complete(transcript: &[u8]) -> bool {
+    let last = |mark: &[u8]| transcript.windows(mark.len()).rposition(|w| w == mark);
+    last(b"\x1b[?2026h") <= last(b"\x1b[?2026l")
+}
+
 async fn screen_at(
     tty: &mut Terminal,
     cols: u16,
@@ -96,7 +103,7 @@ async fn screen_at(
         parser.process(&tty.transcript[consumed..]);
         consumed = tty.transcript.len();
         let rows: Vec<_> = parser.screen().rows(0, cols).collect();
-        if matches(&rows) {
+        if frame_complete(&tty.transcript) && matches(&rows) {
             return rows;
         }
         assert!(

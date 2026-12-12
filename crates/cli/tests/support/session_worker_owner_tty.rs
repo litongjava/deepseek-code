@@ -191,7 +191,8 @@ async fn prompt_picker_panels_and_focus_share_one_owner() {
     command(&mut tty, "/plugins", b"owner-plugin").await;
     key(&mut tty, b"\x1b[B ", b"Show disabled").await;
     key(&mut tty, b"\r", b"Disabled plugins").await;
-    key(&mut tty, b"\x1b[B\x1b[B ", b"never used").await;
+    // The list defers usage totals, so wait for the enabled mark itself.
+    key(&mut tty, b"\x1b[B\x1b[B ", "\u{2714} owner-plugin".as_bytes()).await;
     key(&mut tty, b"\x1b", b"\x1b[?2004h").await;
     tty.wait_output(PROMPT, true).await;
     assert_eq!(

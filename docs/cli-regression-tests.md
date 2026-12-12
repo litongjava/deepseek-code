@@ -748,6 +748,8 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 `/provider` 模型预算：用隔离配置手动添加未指定窗口的 `gpt-6.3-astra`，确认显示 `context budget 258.0K`。筛选并选中该行，按 `Ctrl+E`，输入 `0` 应拒绝保存，`Esc` 应保留原值、筛选和选中行。再次编辑，输入正整数并回车，确认当前会话和重启后都使用新值，其他模型和 `max output` 不变。清空后保存应移除显式窗口。
 
+默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对输出和 `cli.json`，确认 `config.json` 字节不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且两个文件均不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。
+
 `provider_panel.rs` 第三方目录手动检查：在隔离数据目录的 `cache/models-dev/catalog-v1.json` 放入 24 小时内的目录（至少 17 家非预设、未连接的提供商），用 `drive_dcl.py --mock-provider` 打开 `/provider`。在 Google Gemini 下方的 `Known third-party providers` 按回车，检查每页最多 8 行、左右翻页（包括末页和返回）、按名称/ID/主机筛选后的页数及小终端底栏。回车进入条目，核对协议、地址和密钥环境变量提示；输入测试凭据后核对目录模型的上下文、输出上限与识图能力。退出不保存，再用 `Ctrl+S` 检查仅保存所选模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
 
 `/model refresh` 刷新当前提供商的模型列表，`/provider refresh [ID]` 刷新指定提供商（省略 ID 时刷新当前提供商）。刷新以上游返回的模型 ID 为准：新增上游新出现的模型，移除上游不再返回的模型（包括手工添加的）。同一 ID 保留本地名称、启用状态、上下文窗口和协议等设置；新模型使用现有模板并默认启用。
@@ -882,7 +884,7 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 - `native_compaction::pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input`：核对两段文本摘要、合并、最终摘要和三次主请求的顺序。大 steer 到达后，若可压缩的前缀只有上次摘要及其提醒且整段仍能装下，网关收到零次额外压缩请求；后续切点包含第一次 Read 的完整结果和 steer，第二次 Read 保留在主请求。
 - `protected_exchange_must_fit_with_the_host_boundary_and_request_overhead` 用 96,000-token 的 Responses 网关检查同一跳过条件。最近一次 Read 与 steer 的消息行能装下，但指令、工具定义、输出 schema 及 1,000-token 输出预留使整次请求超限时，引擎在本地返回容量错误，网关只收到压缩后的第一次主请求。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::sdk_manual_compact`：续接已有会话，检查 stream-json 的 /compact focus 只发送压缩请求。直接成功、429 后成功和回退成功都只产生一个边界，持续失败保留全部历史。核对通知、边界 ID 和唯一终态。用 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::steering::` 验证未知命令仍进入模型，以及提交前后中断后的结果。 同一组测试验证 SDK 拒绝登出和导出，并验证 SDK 与 print 都能调用与内置命令同名的项目技能。用 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::embedded_images_reach_both_providers` 检查含图片的 /compact 文本仍作为普通回合发送。
-- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::manual_`：用临时会话实际执行 `/compact`。429 后成功只新增一个边界；两条路径持续 429 时命令返回错误，历史保持原样。12 条 Read 结果跨过微压缩阈值时，逐项对比原生请求与摘要请求追加指令前的全部输入。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::manual_`：用临时会话实际执行 `/compact`。429 后成功只新增一个边界；两条路径持续 429 时命令返回错误，历史保持原样。12 条 Read 结果用例中，历史本身须超过半窗的微压缩阈值，加入工具定义、系统提示和摘要指令后仍须能整窗重放。逐项对比原生请求与摘要请求追加指令前的全部输入，不能用单条 `Conversation JSON` 恢复请求代替。
 - `cargo test --locked -p deepseek-code-cli --test worker_sessions idle_compaction::`：真实 PTY 完成一轮后，把请求开始时间改到缓存到期前。核对只发送一次摘要请求、说明行和设置路径，压缩期间输入的文字留在输入框。`idleCompaction` 为 `false` 或缓存已过期时没有摘要请求。真实提供商的缓存命中需另行核对。
 - `cargo test --locked -p deepseek-code-cli --bin dcl attached_worker_shows_compaction_notice_and_keeps_recovery_footer`：附着终端只显示一次软限制提示；最终错误保留原生和摘要的 HTTP 状态码及恢复操作，不输出原始响应正文。
 - `cargo test --locked -p deepseek-code-core --test compaction compaction_cache_prefix::`：主回合完成后重开引擎，通过本地 Chat、Anthropic Messages 和非 GPT Responses 接口比较完整请求体。摘要须保留主回合的系统指令、工具定义、首条消息的提醒和后续回答，末尾只追加一条含 keep 的用户指令。即使回复同时含正文与写文件调用，也只能提交正文；历史只增加摘要边界。按请求 ID 核对 SQLite 的输入和缓存读取 token 数，包括截断后的各次恢复请求。
