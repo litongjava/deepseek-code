@@ -112,6 +112,15 @@ impl SessionDb {
     pub fn code_selection_for_inspection(
         &self,
     ) -> Result<(ConversationRow, ResumedWorkspace)> {
+        self.inspect_with_removed_roots(&[])
+    }
+
+    /// Only an admitted turn's paused prompt may exclude an added root that
+    /// has since been redirected. Never use this to authorize a workspace.
+    pub(crate) fn inspect_with_removed_roots(
+        &self,
+        removed: &[PathBuf],
+    ) -> Result<(ConversationRow, ResumedWorkspace)> {
         let _guard = self.stores.key_lock(&self.key, false, false)?;
         self.check_directory()?;
         self.stores.global().read(|c| {
@@ -129,6 +138,7 @@ impl SessionDb {
                 self.id(),
                 &row,
                 &self.stores.layout().workspaces(),
+                removed,
             )?;
             if row.project_id.is_none() {
                 if let ResumedWorkspace::Available(path) = &workspace {
@@ -145,6 +155,7 @@ fn inspection_workspace(
     id: &str,
     row: &ConversationRow,
     workspaces_root: &Path,
+    removed: &[PathBuf],
 ) -> Result<ResumedWorkspace> {
     let Some(project_id) = row.project_id.as_deref().filter(|id| !id.is_empty()) else {
         let path = super::lifecycle::workspace(conn, workspaces_root, id)?;
@@ -165,14 +176,17 @@ fn inspection_workspace(
     );
     let mut existing = Vec::new();
     let mut missing = Vec::new();
-    for folder in &project.folders {
+    for (index, folder) in project.folders.iter().enumerate() {
         let path = Path::new(&folder.path);
         ensure!(
             path.is_absolute(),
             "Folder must be an existing absolute directory: {}",
             path.display()
         );
-        if path.is_dir() {
+        // Keep checking trust for the entire recorded set. A replacement at
+        // an excluded path is not the directory the turn was granted.
+        let excluded = index > 0 && removed.iter().any(|p| p.as_os_str() == path.as_os_str());
+        if !excluded && path.is_dir() {
             existing.push(folder.path.clone());
         } else {
             missing.push(folder.path.clone());
@@ -542,6 +556,32 @@ mod inspection_tests {
                 .expect("changed canonical path")
         );
         assert!(error.contains("Project folders have changed"), "{error}");
+    }
+
+    #[test]
+    fn removed_add_dir_still_requires_trust_for_the_excluded_folder() {
+        let fixture = Fixture::new();
+        let added = fixture.root.path().join("docs");
+        let shard = fixture.stores.open_session(&fixture.id).unwrap();
+        fixture
+            .stores
+            .fixture_directory(|conn| {
+                conn.execute(
+                    "INSERT INTO deepseek_code_project_folders(project_id,path,trusted,sort_order)
+                     SELECT project_id,?2,0,1 FROM deepseek_code_conversations WHERE id=?1",
+                    params![fixture.id, added.to_string_lossy()],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let error = shard
+            .inspect_with_removed_roots(&[added])
+            .err()
+            .expect("a missing folder does not bypass trust");
+        assert!(
+            error.to_string().contains("Trust all project folders"),
+            "{error}"
+        );
     }
 
     #[test]

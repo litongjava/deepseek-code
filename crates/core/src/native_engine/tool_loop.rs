@@ -354,6 +354,8 @@ pub struct ToolLoopExecutor {
         Option<std::sync::Arc<crate::services::session_messages::ExecutionLease>>,
     message_deliveries: usize,
     pending_plan_reset: Option<(String, crate::db::session_store::SessionDb)>,
+    /// Added roots admitted for this turn, even if not usable in the current step.
+    added_directories: Vec<AddedDirectory>,
     allowed_directories: Vec<std::path::PathBuf>,
     /// Built-in tools the model loaded with ToolLoad in this session, in load
     /// order.

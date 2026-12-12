@@ -545,6 +545,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 回合中删除工作区：`cargo test --locked -p deepseek-code-cli --test tools_cli -- removed_workspace`。Unix 上用实际 `dcl` 和本地 mock：OpenAI 的 Bash 切到另一个目录再删除工作区，Anthropic 的 Bash 删除当前目录及其父目录。检查相对路径 Read 和 Bash pwd 使用保存的 cwd 或最近仍存在的祖先，每个后续请求只有一条工作区提醒，最终文本正常返回、退出 0。另查 resume 不能把临时 cwd 当成项目，新启动缺失的 `-C` 仍在请求 provider 前报错。
 
+回合中删除 `--add-dir`：`cargo test --locked -p deepseek-code-cli --test tools_cli -- removed_add_dir removed_workspace` 和 `cargo test --locked -p deepseek-code-core --lib -- removed_add_dir inspection_tests`。Unix 上用实际 `dcl` 和 OpenAI、Anthropic 本地 mock。Bash 删除临时附加目录后，下一请求起只保留一条点名该目录的提醒，不切换主目录；相对 Read 仍读到主目录，另一个附加目录仍可读，最终返回文本并退出 0。用 `dontAsk` 验证父目录、已删除目录、同一步或后续步骤换上的外部符号链接都不授予 Read 权限。核对数据库中目录路径、顺序及信任位不变；缺失路径的新启动和 `--print --resume` 在发请求前失败，交互恢复仍只读。核心测试另查未信任的缺失目录、上级目录重定向和原目录恢复。
+
 `namespaced_direct_read_resolves_once_and_unknown_still_fails` 和 `namespaced_nested_read_uses_normal_permissions`：直接调用和脚本内的 `functions.Read` 都按 `Read` 分发，只移除一层前缀；拒绝规则按原工具名生效。
 
 并行工具计时：`cargo test --locked -p deepseek-code-core --lib parallel_tool`。Unix 用例 `parallel_tool_durations_measure_each_body` 对 OpenAI 与 Anthropic 各发一批只读调用：`Bash` 等一秒读取管道，随后列出的 `Read` 立即读取普通文件。核对执行耗时分别大于 900 ms、小于 300 ms，下一次模型请求的结果仍按调用顺序配对。

@@ -414,14 +414,77 @@ pub(super) fn shell_state_input(
     input
 }
 
+pub(super) struct AddedDirectory {
+    path: std::path::PathBuf,
+    notified: bool,
+}
+
+impl AddedDirectory {
+    fn removed(&self) -> Result<bool> {
+        match self.path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e).with_context(|| format!("Cannot inspect {}", self.path.display())),
+            Ok(meta) if meta.is_symlink() => Ok(true),
+            Ok(_) => {
+                // A parent may have been redirected. Compare in the same
+                // canonical display form used at admission (including UNC).
+                let saved = [self.path.to_string_lossy().into_owned()];
+                Ok(crate::db::project_repo::normalize_folders(&saved)? != saved)
+            }
+        }
+    }
+}
+
 impl ToolLoopExecutor {
-    /// Called between provider steps, never to admit a new turn. Do not treat
-    /// a permission error, a replaced folder, or a dangling link as removal.
-    pub(super) fn recover_removed_workspace(&mut self, iteration: usize) -> Option<String> {
+    /// Called between provider steps, never to admit a new turn.
+    pub(super) fn recover_removed_workspace(&mut self, iteration: usize) -> Result<Vec<String>> {
+        if iteration == 0 {
+            return Ok(Vec::new());
+        }
+        let mut notices = Vec::new();
+        if let Some(notice) = self.recover_primary_workspace() {
+            notices.push(notice);
+        }
+        let mut removed = Vec::new();
+        if self.fallback_cwd.is_some() {
+            removed.push(std::path::PathBuf::from(&self.workspace_cwd));
+        }
+        // The first project root is the primary (or its bound worktree).
+        // Never substitute a parent or follow a replacement for an added root.
+        if self.added_directories.is_empty() && self.allowed_directories.len() > 1 {
+            self.added_directories = self
+                .allowed_directories
+                .drain(1..)
+                .map(|path| AddedDirectory {
+                    path,
+                    notified: false,
+                })
+                .collect();
+        }
+        self.allowed_directories.truncate(1);
+        for added in &mut self.added_directories {
+            if !added.removed()? {
+                self.allowed_directories.push(added.path.clone());
+                continue;
+            }
+            removed.push(added.path.clone());
+            if !added.notified {
+                notices.push(format!("<system-reminder>\nThe additional directory was removed: {}. It is no longer available to tools. Other directory permissions are unchanged.\n</system-reminder>", added.path.display()));
+                added.notified = true;
+            }
+        }
+        if let Some(memory) = &mut self.file_memory {
+            memory.suspend_removed_workspace(removed);
+        }
+        Ok(notices)
+    }
+
+    /// Do not treat a permission error, a replaced primary folder, or a
+    /// dangling link as removal.
+    fn recover_primary_workspace(&mut self) -> Option<String> {
         use std::path::Path;
         let workspace = Path::new(&self.workspace_cwd);
-        if iteration == 0
-            || !workspace.is_absolute()
+        if !workspace.is_absolute()
             || !std::fs::symlink_metadata(self.get_workspace_cwd())
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         {
@@ -438,9 +501,6 @@ impl ToolLoopExecutor {
         if self.fallback_cwd.is_some() {
             self.fallback_cwd = Some(next);
             return None;
-        }
-        if let Some(memory) = &mut self.file_memory {
-            memory.suspend_removed_workspace(workspace);
         }
         let notice = format!("<system-reminder>\nThe workspace was removed: {}. Tools now use {next} as their default directory for this turn. Directory permissions are unchanged.\n</system-reminder>", workspace.display());
         self.fallback_cwd = Some(next);

@@ -132,6 +132,7 @@ impl ToolLoopExecutor {
             execution_lease: None,
             message_deliveries: 0,
             pending_plan_reset: None,
+            added_directories: Vec::new(),
             allowed_directories: Vec::new(),
             loaded_tools: Default::default(),
             exposed_tools: None,

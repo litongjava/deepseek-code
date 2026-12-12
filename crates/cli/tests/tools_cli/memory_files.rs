@@ -1,4 +1,7 @@
 //! File memories through actual CLI requests and tools, both supported protocols.
+#[cfg(unix)]
+#[path = "removed_add_dir.rs"]
+mod removed_add_dir;
 #[path = "removed_workspace.rs"]
 mod removed_workspace;
 #[path = "../support/tool_loading.rs"]

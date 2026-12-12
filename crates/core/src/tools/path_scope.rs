@@ -34,10 +34,19 @@ pub(crate) async fn with_edit_session<F: Future>(session: Option<String>, future
     EDIT_SESSION.scope(session, future).await
 }
 
+// ALLOWED holds canonical paths captured at admission. A missing root must
+// not authorize creation under it, and callers must not recanonicalize a
+// stale grant into a different directory (including through an ancestor).
+fn still_bound(root: &Path) -> bool {
+    root.is_dir() && root.canonicalize().is_ok_and(|current| current == root)
+}
+
 /// The session's additional trusted directories, for tools that resolve many
 /// paths in one call. Empty outside an engine turn.
 pub(crate) fn allowed_roots() -> Vec<PathBuf> {
-    ALLOWED.try_with(Clone::clone).unwrap_or_default()
+    ALLOWED
+        .try_with(|roots| roots.iter().filter(|p| still_bound(p)).cloned().collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn sync_scope_allowed<R>(directories: Vec<PathBuf>, work: impl FnOnce() -> R) -> R {
@@ -318,13 +327,45 @@ pub(super) fn allows(canonical: &Path) -> bool {
         return true;
     }
     ALLOWED
-        .try_with(|roots| roots.iter().any(|root| canonical.starts_with(root)))
+        .try_with(|roots| {
+            roots
+                .iter()
+                .any(|root| canonical.starts_with(root) && still_bound(root))
+        })
         .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removed_add_dir_never_follows_a_redirected_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("trees");
+        let added = parent.join("docs");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::create_dir_all(outside.join("docs")).unwrap();
+        scope(vec![added.clone()], async {
+            assert!(allows(&added.join("file")));
+            std::fs::rename(&parent, root.join("saved")).unwrap();
+            assert!(!allows(&added.join("file")));
+            assert!(allowed_roots().is_empty());
+            std::os::unix::fs::symlink(&outside, &parent).unwrap();
+            assert!(added.is_dir());
+            assert!(!allows(&added.join("file")));
+            assert!(!allows(&outside.join("docs/file")));
+            assert!(allowed_roots().is_empty());
+            std::fs::rename(&parent, root.join("redirect")).unwrap();
+            std::fs::rename(root.join("saved"), &parent).unwrap();
+            assert_eq!(allowed_roots(), [added]);
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn explicit_path_rules_cover_every_file_edit_tool_and_deny_wins() {
         use crate::permissions::rules::PermissionAction;

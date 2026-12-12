@@ -61,7 +61,7 @@ impl ToolLoopExecutor {
             let api_key_len = self.provider.provider.api_key.len();
             self.ensure_permission_continuation()?;
             self.resume_pending_owned_children().await;
-            let cwd_notice = self.recover_removed_workspace(iteration);
+            let cwd_notices = self.recover_removed_workspace(iteration)?;
             self.retain_in_flight_additions(&conversation_messages)?;
             if iteration == 0 {
                 let anchor = self.turn_start_anchor();
@@ -99,7 +99,7 @@ impl ToolLoopExecutor {
                 }
             }
             let durable_len = conversation_messages.len();
-            if let Some(notice) = cwd_notice {
+            for notice in cwd_notices {
                 self.push_anthropic_reminder(&mut conversation_messages, notice);
             }
             for context in self.drain_async_hook_messages() {
