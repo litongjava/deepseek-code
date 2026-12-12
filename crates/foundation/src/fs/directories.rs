@@ -30,9 +30,7 @@ pub struct DirectoryListing {
 }
 
 fn display(path: &Path) -> String {
-    let text = path.to_string_lossy().into_owned();
-    // Windows canonical paths carry a verbatim prefix that users never type.
-    text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
+    super::display_paths(&path.to_string_lossy()).into_owned()
 }
 
 fn roots() -> Vec<String> {

@@ -131,7 +131,7 @@ impl TurnProgress {
         let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
         let number = *self.numbers.entry(id.to_owned()).or_insert(next);
         if let Some(title) = title { self.tool_titles.insert(id.into(), title.into()); }
-        let preview = if title.is_some() {
+        let preview = if title.is_some() || show_call_arguments(name) {
             super::tool_view::display_label(name, input, self.workspace.as_deref(), title)
         } else {
             tool_preview_in_workspace(name, input, self.workspace.as_deref())
@@ -205,7 +205,15 @@ impl TurnProgress {
         } else {
             FINISHED_MARKER
         };
-        let label = self.tool_titles.get(id).map(|title| super::tool_view::display_label(name, &effective_input, self.workspace.as_deref(), Some(title)));
+        let title = self.tool_titles.get(id).map(String::as_str);
+        let label = (title.is_some() || show_call_arguments(name)).then(|| {
+            super::tool_view::display_label(
+                name,
+                &effective_input,
+                self.workspace.as_deref(),
+                title,
+            )
+        });
         self.notice(&format!("{summary_prefix}{number}{}", tool_result_summary(label.as_deref().unwrap_or(name), output, failed, elapsed).trim_start()));
         self.set_activity("Working");
     }
@@ -636,6 +644,10 @@ pub(crate) fn tool_preview(name: &str, input: &Value) -> String {
     tool_preview_in_workspace(name, input, None)
 }
 
+fn show_call_arguments(name: &str) -> bool {
+    matches!(name, "Bash" | "Grep" | "Glob" | "WebSearch" | "WebFetch")
+}
+
 /// The name the reference CLI shows for a tool.
 pub(crate) fn display_name(name: &str) -> &str {
     match name {
@@ -680,6 +692,9 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
         return tool_load_label(input, 80);
     }
     if let Some(label) = super::tool_view::mcp_call(name, input) { return label; }
+    if let Some(label) = super::tool_view::batch_label(name, input, workspace, false) {
+        return label;
+    }
     let name = single_line(name);
     let preview = if name == "WebFetch" {
         input["url"].as_str().map(single_line)
@@ -1256,7 +1271,11 @@ mod tests {
             progress.before_text("Streamed text\n");
             eprintln!("Streamed text");
             progress.tool_finished("mcp", mcp, &effective, "ok", false);
-            progress.tool_started("bash", "Bash", &serde_json::json!({"command": "pwd"}));
+            progress.tool_started(
+                "bash",
+                "Bash",
+                &serde_json::json!({"command": "pwd", "description": "Show cwd"}),
+            );
             progress.tool_finished("bash", "Bash", &serde_json::Value::Null, "ok", false);
             progress.clear();
             return;
@@ -1270,6 +1289,8 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            // Match the 100x40 vt100 parser even when the host console is wider.
+            .env("DCL_TEST_GOLDEN_TRANSCRIPT", "1")
             .output()
             .unwrap();
         assert!(child.status.success());
@@ -1290,7 +1311,11 @@ mod tests {
             r#"● #1 mcp__fixture__probe({"q":"effective"})"#
         );
         assert_eq!(screen.matches("● #1").count(), 1);
-        assert!(screen.contains("● #2 Bash · done"), "{screen}");
+        assert!(screen.contains("○ #2 Bash(Show cwd,pwd)"), "{screen}");
+        assert!(
+            screen.contains("● #2 Bash(Show cwd,pwd) · done"),
+            "{screen}"
+        );
     }
 
     #[test]

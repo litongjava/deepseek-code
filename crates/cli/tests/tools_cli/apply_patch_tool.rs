@@ -418,7 +418,15 @@ async fn mixed_patch_applies_through_the_engine_and_persists_one_call() {
     let requests = env.fixture.requests.lock().unwrap();
     let model_output = last_tool_output(&requests[2]).expect("tool message");
     let workspace = env.workspace.canonicalize().unwrap();
-    let path = |file: &str| workspace.join(file).display().to_string();
+    let path = |file: &str| {
+        let target = workspace.join(file);
+        deepseek_code_core::fs::display_paths(&target.to_string_lossy()).into_owned()
+    };
+    assert!(!model_output.contains(r"\\?\"), "{model_output}");
+    assert_eq!(
+        value["applied"][1]["path"],
+        workspace.join("edit.txt").to_string_lossy().as_ref()
+    );
     assert_eq!(
         model_output.lines().collect::<Vec<_>>(),
         [
@@ -818,6 +826,52 @@ async fn accept_edits_persisted_confirmation_blocks_apply_patch_and_edit_alike()
                 || text.contains("requires confirmation"),
             "{case}: {text}"
         );
+    }
+}
+
+#[tokio::test]
+async fn only_full_access_can_patch_an_external_file_after_reading_it() {
+    for full_access in [true, false] {
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().canonicalize().unwrap().join("config.json");
+        std::fs::write(&path, "before\n").unwrap();
+        let target =
+            deepseek_code_core::fs::display_paths(path.to_str().unwrap()).replace('\\', "/");
+        let patch = json!({"patch": format!(
+            "*** Begin Patch\n*** Update File: {target}\n@@\n-before\n+after\n*** End Patch"
+        )});
+        let env = start(vec![
+            ("ApplyPatch", patch.clone()),
+            ("Read", json!({"file_path": target})),
+            ("ApplyPatch", patch),
+        ])
+        .await;
+        tool_loading::enable(&env.data, &["ApplyPatch"]);
+        let flags: &[&str] = if full_access {
+            &["--yolo"]
+        } else {
+            &["--permission-mode", "bypass"]
+        };
+        let output = run_with_flags(&env, "update external config", flags).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = env.fixture.requests.lock().unwrap();
+        let first = last_tool_output(&requests[1]).unwrap();
+        let last = last_tool_output(&requests[3]).unwrap();
+        if full_access {
+            assert!(first.contains("Call Read"), "{first}");
+            assert!(last.contains("1 updated"), "{last}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        } else {
+            assert!(last.contains("outside the trusted"), "{last}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+        }
+        for message in [first, last] {
+            assert!(!message.contains(r"\\?\"), "{message}");
+        }
     }
 }
 

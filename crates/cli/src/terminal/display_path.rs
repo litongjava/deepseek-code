@@ -1,10 +1,11 @@
 //! Presentation only: never use these labels to open a file or persist a tool call.
+use deepseek_code_core::fs::display_paths;
 use std::path::{Component, Path};
 
 pub(super) fn label(path: &str, workspace: Option<&Path>) -> String {
-    let path = readable(path);
-    let path = path.as_str();
-    let workspace = workspace.map(|value| readable(&value.to_string_lossy()));
+    let path = display_paths(path);
+    let path = path.as_ref();
+    let workspace = workspace.map(|value| display_paths(&value.to_string_lossy()).into_owned());
     let workspace = workspace.as_deref().map(Path::new);
     let Some(workspace) = workspace else {
         return path.into();
@@ -42,21 +43,6 @@ pub(super) fn label(path: &str, workspace: Option<&Path>) -> String {
         ".".into()
     } else {
         relative
-    }
-}
-
-/// Windows extended paths remain unchanged for I/O; hide only their display prefix.
-fn readable(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if rest.as_bytes().get(1) == Some(&b':') {
-            rest.into()
-        } else {
-            path.into()
-        }
-    } else {
-        path.into()
     }
 }
 

@@ -306,6 +306,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 2. 点击后显示完整 diff，末尾有 `(click to collapse)`；再点击回到折叠状态。
    在 `Color scheme = e-ink` 下展开已完成的 ApplyPatch，检查未改动行的正文（包括代码关键字、数字和窄屏折行）跟随终端默认前景色；行号、增删标记和替换字符保留原配色。切回 `default`，同一段上下文恢复主题配色。
 3. Bash、Python、PowerShell 的结果默认只留带 `(click to expand)` 的标题。点击显示完整多行命令和输出，收起后恢复一行。
+   用 `searches`、`queries`、`urls` 分别提交 Grep、Glob、WebSearch 和 WebFetch 批量调用。检查标题包含模式和路径、搜索词或网址。超过三项时保留前两项和剩余数量，展开后查看全部参数。Bash 有非空描述时显示 `Bash(描述,命令)`，无描述时保留原有格式。检查运行中、完成后、Ctrl+O 和恢复后的记录。Windows 盘符和 UNC 路径在标题、错误和目录列表中使用普通写法，历史记录中的扩展路径也应正确显示。
+   自动检查用 `cargo test --locked -p deepseek-code-cli --bin dcl -- batch_arguments_show bash_description_precedes restored_tool_errors format_directories`。
 4. `--resume` 后，修改行的显示和点击效果与上面相同。
 5. 思考内容 `Thought ... (click to expand)` 和较长的用户消息也能展开、收起。
 6. 在工具返回前按 `Ctrl+O` 并保持详细记录打开。详细记录保留打开时的 `○`，调整宽度或按 `[` 打印时仍使用这份记录。调用返回后重新打开，标题应为 `●`。
@@ -1097,6 +1099,8 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 `prompt::tests::parallel_call_rule_lives_with_shell_batching_outside_static_cache_blocks` 检查独立调用在同一响应并行发出、依赖调用分开发出的规则只出现一次，和 shell 串联指引同处会话尾段，不改变四个静态缓存断点。
 
 ## ApplyPatch 补丁工具
+
+`only_full_access_can_patch_an_external_file_after_reading_it` 使用临时工作区外的配置文件。用绝对路径执行同一补丁，`--yolo` 下未读拒绝、读后成功，普通 bypass 在读后仍拒绝。检查 Windows 诊断文本和发送给模型的补丁摘要使用普通路径，结构化工具记录保留规范路径。`full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks` 另测移动目标、`..` 和指向外部的目录链接，Windows 使用目录联接。
 
 `both_full_replacement_forms_require_a_read_and_apply_as_one_update` 覆盖 Add 覆盖已有文件和相邻 Delete + Add：未读时整补丁拒绝，Read 仍读到原内容，重试只报告一次 update。
 

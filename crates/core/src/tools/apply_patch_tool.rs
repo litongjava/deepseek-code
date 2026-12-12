@@ -78,7 +78,7 @@ The patch is line-oriented and must start with `*** Begin Patch` and end with `*
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
-Every path is validated before anything changes; traversal, symbolic-link targets, and files outside the workspace/additional directories are refused. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
+Every path is validated before anything changes. Traversal and symbolic-link targets are refused. Only full access permits absolute paths outside the workspace/additional directories. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -299,7 +299,10 @@ fn trusted_roots(cwd: &str) -> std::result::Result<TrustedRoots, String> {
         .into_iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-    TrustedRoots::new(cwd, &additional).map_err(|error| error.to_string())
+    let mut roots = TrustedRoots::new(cwd, &additional).map_err(|error| error.to_string())?;
+    roots.full_access = path_scope::bypass_permissions()
+        && path_scope::permission_manager().is_some_and(|pm| pm.full_access_available());
+    Ok(roots)
 }
 
 fn change_paths(change: &DiskChange) -> Vec<&Path> {
@@ -348,6 +351,7 @@ fn failure(
     warnings: Vec<String>,
     created_dirs: Vec<PathBuf>,
 ) -> Value {
+    let message = crate::fs::display_paths(&message);
     json!({
         "success": false,
         "content": format!("ApplyPatch failed: {message}"),
@@ -452,7 +456,7 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         "content": content,
         "error": report.error.as_ref().map(|error| json!({
             "kind": apply_error_kind(error),
-            "message": error.to_string(),
+            "message": crate::fs::display_paths(&error.to_string()),
         })),
         "applied": report.applied.iter().map(|change| json!({
             "path": change.path.to_string_lossy(),

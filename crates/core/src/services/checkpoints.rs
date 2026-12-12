@@ -119,7 +119,7 @@ pub struct RestorePreview {
     pub conflicts: Vec<String>,
     pub restored: bool,
 }
-fn no_links(path: &Path) -> Result<()> {
+pub(crate) fn no_links(path: &Path) -> Result<()> {
     let mut cursor = PathBuf::new();
     for component in path.components() {
         cursor.push(component.as_os_str());

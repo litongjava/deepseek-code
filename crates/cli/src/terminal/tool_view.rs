@@ -158,6 +158,72 @@ pub(super) fn wrap_call(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+fn summarize_items(items: &[String], separator: &str, expanded: bool) -> String {
+    if !expanded && items.len() > 3 {
+        format!(
+            "{}{separator}+{} more",
+            items[..2].join(separator),
+            items.len() - 2
+        )
+    } else {
+        items.join(separator)
+    }
+}
+
+fn search_argument(input: &Value, workspace: Option<&std::path::Path>, expanded: bool) -> String {
+    let pattern = if let Some(patterns) = input["patterns"].as_array() {
+        let items: Vec<_> = patterns
+            .iter()
+            .filter_map(Value::as_str)
+            .map(printable)
+            .collect();
+        summarize_items(&items, ", ", expanded)
+    } else {
+        printable(input["pattern"].as_str().unwrap_or_default())
+    };
+    match input["path"].as_str() {
+        Some(path) => {
+            let path = super::display_path::label(path, workspace);
+            format!("pattern: {pattern}, path: {}", printable(&path))
+        }
+        None => pattern,
+    }
+}
+
+pub(super) fn batch_label(
+    name: &str,
+    input: &Value,
+    workspace: Option<&std::path::Path>,
+    expanded: bool,
+) -> Option<String> {
+    let (key, separator) = match name {
+        "Grep" | "Glob" => ("searches", "; "),
+        "WebSearch" => ("queries", ", "),
+        "WebFetch" => ("urls", ", "),
+        _ => return None,
+    };
+    let items: Vec<_> = input[key]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| match name {
+            "WebSearch" => Some(format!(
+                "{:?}",
+                super::progress::single_line(entry.as_str()?)
+            )),
+            "WebFetch" => entry.as_str().map(super::progress::single_line),
+            _ => Some(search_argument(entry, workspace, expanded)),
+        })
+        .filter(|item| !item.is_empty())
+        .collect();
+    let name = super::progress::display_name(name);
+    let args = summarize_items(&items, separator, expanded);
+    Some(if args.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({args})")
+    })
+}
+
 /// `Bash(ls -la)` for previewable inputs, otherwise the tool name.
 pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> String {
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
@@ -212,29 +278,8 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
     }
     if let Some(label) = mcp_call(name, input) { return label; }
     if matches!(name, "Grep" | "Glob") {
-        let pattern = if name == "Glob" {
-            if let Some(patterns) = input.get("patterns").and_then(Value::as_array) {
-                let items: Vec<String> = patterns
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(printable)
-                    .collect();
-                if items.len() <= 3 {
-                    items.join(", ")
-                } else {
-                    format!("{}, {}, +{} more", items[0], items[1], items.len() - 2)
-                }
-            } else {
-                printable(input["pattern"].as_str().unwrap_or_default())
-            }
-        } else {
-            printable(input["pattern"].as_str().unwrap_or_default())
-        };
-        let path = input["path"].as_str().map(|path| super::display_path::label(path, workspace));
-        return match path {
-            Some(path) => format!("{name}(pattern: {pattern}, path: {})", printable(&path)),
-            None => format!("{name}({pattern})"),
-        };
+        return batch_label(name, input, workspace, false)
+            .unwrap_or_else(|| format!("{name}({})", search_argument(input, workspace, false)));
     }
     if name == "Read" {
         if let Some(files) = input.get("files").and_then(Value::as_array) {
@@ -251,11 +296,7 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
                 })
                 .collect();
             if !names.is_empty() {
-                let summary = if names.len() <= 3 {
-                    names.join(", ")
-                } else {
-                    format!("{}, {}, +{} more", names[0], names[1], names.len() - 2)
-                };
+                let summary = summarize_items(&names, ", ", false);
                 return format!("Read({summary})");
             }
         }
@@ -506,6 +547,7 @@ pub fn plain_terminal_text(text: &str) -> String {
             }
         }
     }
+    let text = deepseek_code_core::fs::display_paths(text);
     let mut plain = PlainOutput(String::with_capacity(text.len()));
     vte::Parser::new().advance(&mut plain, text.as_bytes());
     plain.0
@@ -818,10 +860,22 @@ fn printable(line: &str) -> String {
         .collect()
 }
 
-/// What precedes the command in a shell call's label: `detach,` or the SSH connection.
+/// Shared by the one-line preview and the expanded multiline command.
 pub(super) fn command_prefix(name: &str, input: &Value) -> String {
     match name {
-        "Bash" if input["detach"] == true => "detach,".into(),
+        "Bash" => {
+            let mut prefix = input["description"]
+                .as_str()
+                .map(|text| super::progress::single_line(&plain_terminal_text(text)))
+                .unwrap_or_default();
+            if !prefix.is_empty() {
+                prefix.push(',');
+            }
+            if input["detach"] == true {
+                prefix.push_str("detach,");
+            }
+            prefix
+        }
         "SSH" => input["name"]
             .as_str()
             .map(|connection| format!("{},", super::progress::single_line(&plain_terminal_text(connection))))
@@ -1072,8 +1126,10 @@ fn expanded_header(
     if let Some(lines) = compact::expanded_shell_header(name, input, failed) {
         return lines;
     }
+    let label = batch_label(name, input, workspace, true)
+        .unwrap_or_else(|| result_label(name, input, output, workspace));
     let mut lines = vec![change_view::tool_call(
-        &result_label(name, input, output, workspace),
+        &label,
         if failed { "error" } else { "" },
         failed,
     )];
@@ -1603,6 +1659,86 @@ mod tests {
     fn web_tools_use_the_reference_names() {
         assert_eq!(label("WebFetch", &json!({"url":"https://example.com/","prompt":"title?"}), None), "Fetch(https://example.com/)");
         assert_eq!(label("WebSearch", &json!({"query":"rust 1.85"}), None), "Web Search(\"rust 1.85\")");
+    }
+
+    #[test]
+    fn restored_tool_errors_display_drive_and_unc_paths() {
+        let message = r"cannot use '\\?\C:\x': resolves to '\\?\UNC\host\share\x'";
+        let output = format!("Error: {}", json!({"content":message}));
+        let expected = r"cannot use 'C:\x': resolves to '\\host\share\x'";
+        assert_eq!(result_text(&output), expected);
+        let rows = expanded("ApplyPatch", &Value::Null, &output, true, None);
+        assert!(change_view::plain(&rows).contains(expected));
+        assert_eq!(plain_terminal_text(message), expected);
+    }
+
+    #[test]
+    fn batch_arguments_show_in_running_finished_and_expanded_headers() {
+        let workspace = std::env::temp_dir().join("workspace");
+        for (name, input, expected) in [
+            (
+                "Grep",
+                json!({"searches":[{"pattern":"fn test","path":workspace.join("src")},{"pattern":"中文"}]}),
+                "Grep(pattern: fn test, path: src; 中文)",
+            ),
+            (
+                "Glob",
+                json!({"searches":[{"patterns":["*.rs","*.md"]},{"pattern":"*.js"}]}),
+                "Glob(*.rs, *.md; *.js)",
+            ),
+            (
+                "WebSearch",
+                json!({"queries":["a\nb","中文"]}),
+                "Web Search(\"a b\", \"中文\")",
+            ),
+            (
+                "WebFetch",
+                json!({"urls":["https://a.test/","https://b.test/"],"prompt":"title?"}),
+                "Fetch(https://a.test/, https://b.test/)",
+            ),
+        ] {
+            let cwd = Some(workspace.as_path());
+            assert_eq!(display_label(name, &input, cwd, None), expected);
+            assert_eq!(
+                super::super::progress::tool_preview_in_workspace(name, &input, cwd),
+                expected
+            );
+            for compact in [false, true] {
+                let _presentation = crate::terminal::presentation::scoped(false, compact);
+                for rows in [
+                    finished(name, &input, "ok", false, None, cwd),
+                    expanded_block(name, &input, "ok", false, None, cwd),
+                ] {
+                    assert!(text(&rows)[0].starts_with(&format!("● {expected}")));
+                }
+            }
+        }
+        let many = json!({"queries":["aa","bb","cc","dd"]});
+        assert_eq!(
+            label("WebSearch", &many, None),
+            r#"Web Search("aa", "bb", +2 more)"#
+        );
+        assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn bash_description_precedes_the_command_in_both_layouts() {
+        let input = json!({"description":"\u{1b}[31m查看\n分支\u{1b}[0m","command":"git branch\ngit status"});
+        let expected = "Bash(查看 分支,git branch git status)";
+        assert_eq!(label("Bash", &input, None), expected);
+        for compact in [false, true] {
+            let _presentation = crate::terminal::presentation::scoped(false, compact);
+            let rows = text(&finished("Bash", &input, "ok", false, None, None));
+            assert!(rows[0].starts_with(&format!("● {expected}")), "{rows:?}");
+            let rows = text(&expanded_block("Bash", &input, "ok", false, None, None));
+            assert_eq!(&rows[..2], ["● Bash(查看 分支,git branch", "git status)"]);
+        }
+        assert_eq!(
+            label("Bash", &json!({"command":"ls","description":"  "}), None),
+            "Bash(ls)"
+        );
+        let detached = json!({"description":"启动","detach":true,"command":"run"});
+        assert_eq!(label("Bash", &detached, None), "Bash(启动,detach,run)");
     }
 
     #[test]

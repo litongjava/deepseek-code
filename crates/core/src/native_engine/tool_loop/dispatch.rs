@@ -1020,7 +1020,10 @@ impl ToolLoopExecutor {
                     self.file_state
                         .check("Edit", &path, store.as_deref(), || history.clone())
                 {
-                    return Some(format!("{}: {error}", path.display()));
+                    return Some(format!(
+                        "{}: {error}",
+                        crate::fs::display_paths(&path.to_string_lossy())
+                    ));
                 }
             }
             return None;

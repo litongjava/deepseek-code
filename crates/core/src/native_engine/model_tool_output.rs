@@ -1144,7 +1144,12 @@ fn apply_patch_model_content(output: &str) -> Option<String> {
     if fields.get("changes_truncated") == Some(&Value::Bool(true)) {
         lines.push("(Diff details truncated)".to_owned());
     }
-    Some(finish_model_text(prefix, lines.join("\n"), suffix))
+    let text = lines.join("\n");
+    Some(finish_model_text(
+        prefix,
+        crate::fs::display_paths(&text).into_owned(),
+        suffix,
+    ))
 }
 
 /// `MySQL` / `Postgres` / `SQLite` model-visible plain text: emit raw TSV/query

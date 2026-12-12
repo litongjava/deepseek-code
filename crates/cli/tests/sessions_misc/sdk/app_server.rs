@@ -237,11 +237,10 @@ async fn app_server_threads_stream_list_and_resume_after_restart() {
             json!({"name":"fixture","roots":[{"path":cwd}],"idempotencyKey":"fixture-project-0001"}),
         )
         .await;
-    assert_eq!(
-        created["project"]["roots"],
-        json!([{"path":cwd}]),
-        "{created}"
-    );
+    // Project roots and listed sessions use ordinary Windows paths.
+    let display_cwd = deepseek_code_core::fs::display_paths(&cwd);
+    let project_roots = json!([{"path":display_cwd}]);
+    assert_eq!(created["project"]["roots"], project_roots, "{created}");
     let again = app
         .call(
             "project/create",
@@ -307,14 +306,10 @@ async fn app_server_threads_stream_list_and_resume_after_restart() {
     let data = listed["data"].as_array().unwrap();
     assert_eq!(data.len(), 1, "{listed}");
     assert_eq!(data[0]["id"], thread);
-    assert_eq!(data[0]["cwd"], cwd);
+    assert_eq!(data[0]["cwd"], display_cwd.as_ref());
     assert_eq!(data[0]["status"]["type"], "idle");
     let projects = app.call("project/list", json!({"limit":100})).await;
-    assert_eq!(
-        projects["data"][0]["roots"],
-        json!([{"path":cwd}]),
-        "{projects}"
-    );
+    assert_eq!(projects["data"][0]["roots"], project_roots, "{projects}");
 
     let history = app
         .call(

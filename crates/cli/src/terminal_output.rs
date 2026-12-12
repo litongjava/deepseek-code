@@ -338,19 +338,28 @@ pub(crate) fn print_stdout(args: std::fmt::Arguments<'_>) {
         // The foreground coordinator delivers the typed error to its caller.
         let _ = stdout_locked().write_fmt(args);
     } else if Stream::Stdout.endpoint().is_terminal() {
-        display_result("stdout", stdout_locked().write_fmt(args));
+        let text = args.to_string();
+        let display = deepseek_code_core::fs::display_paths(&text);
+        display_result("stdout", stdout_locked().write_all(display.as_bytes()));
     } else {
         std::print!("{args}");
     }
 }
 
 pub(crate) fn stderr_diagnostic(args: fmt::Arguments<'_>) {
-    display_result("stderr", write_record(&mut stderr_locked(), args));
+    let text = args.to_string();
+    let display = deepseek_code_core::fs::display_paths(&text);
+    display_result(
+        "stderr",
+        write_record(&mut stderr_locked(), format_args!("{display}")),
+    );
 }
 
 pub(crate) fn print_stderr(args: std::fmt::Arguments<'_>) {
     if Stream::Stderr.endpoint().is_terminal() {
-        display_result("stderr", stderr_locked().write_fmt(args));
+        let text = args.to_string();
+        let display = deepseek_code_core::fs::display_paths(&text);
+        display_result("stderr", stderr_locked().write_all(display.as_bytes()));
     } else {
         std::eprint!("{args}");
     }

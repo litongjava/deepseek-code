@@ -10,9 +10,8 @@
 //!
 //! - [`TrustedRoots::new`] takes the workspace plus additional roots. Every
 //!   root must already exist and is canonicalized.
-//! - Relative patch paths join the workspace. Absolute paths are accepted only
-//!   when the resolved target stays inside a trusted root. Containment is
-//!   checked on canonical components, never on raw string prefixes.
+//! - Relative patch paths join the workspace. Only full access also permits
+//!   explicit absolute paths outside the roots, without link redirection.
 //! - Parent directories may be symbolic links only when the canonical parent
 //!   stays inside a trusted root. A final-component symbolic link is rejected
 //!   rather than followed, so a read, rename or delete always acts on the same
@@ -50,6 +49,7 @@ use super::apply_patch::{
 pub(crate) struct TrustedRoots {
     workspace: PathBuf,
     roots: Vec<PathBuf>,
+    pub(super) full_access: bool,
 }
 
 impl TrustedRoots {
@@ -66,7 +66,11 @@ impl TrustedRoots {
                 roots.push(canonical);
             }
         }
-        Ok(Self { workspace, roots })
+        Ok(Self {
+            workspace,
+            roots,
+            full_access: false,
+        })
     }
 
     /// Join a patch path to the workspace and normalize `.` components.
@@ -102,7 +106,14 @@ impl TrustedRoots {
     }
 
     fn require_contained(&self, raw: &str, canonical: &Path) -> Result<(), FsPatchError> {
-        if self.roots.iter().any(|root| canonical.starts_with(root)) {
+        // Inspect the requested components for redirects. Canonicalization can
+        // change Windows casing and prefixes even for a direct path.
+        let requested = Path::new(raw);
+        if self.roots.iter().any(|root| canonical.starts_with(root))
+            || (self.full_access
+                && requested.is_absolute()
+                && crate::services::checkpoints::no_links(requested).is_ok())
+        {
             return Ok(());
         }
         Err(FsPatchError::Path {
@@ -189,8 +200,9 @@ impl TrustedRoots {
         self.resolve_new(raw)
     }
 
+    /// The apply stage checks parents of an already resolved, revalidated target.
     pub(crate) fn contains(&self, canonical: &Path) -> bool {
-        self.roots.iter().any(|root| canonical.starts_with(root))
+        self.full_access || self.roots.iter().any(|root| canonical.starts_with(root))
     }
 
     /// Resolve a path that must not exist yet. The nearest existing parent must
@@ -851,6 +863,64 @@ mod tests {
         assert!(message.contains("both resolve"), "{message}");
 
         assert_eq!(tree(temp.path()), before);
+    }
+
+    #[test]
+    fn full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let work = dir.join("work");
+        let outside = dir.join("outside");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let file = outside.join("config.json");
+        fs::write(&file, "before\n").unwrap();
+        let mut roots = TrustedRoots::new(&work, &[]).unwrap();
+        roots.full_access = true;
+        let target = outside.join("new/config.json");
+        let plan = patch(&format!(
+            "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n*** End Patch",
+            file.display(),
+            target.display()
+        ));
+        assert!(preflight_patch(&roots, &plan).is_ok());
+        #[cfg(windows)]
+        {
+            let mixed = outside.join("CONFIG.json");
+            if mixed.is_file() {
+                assert_eq!(
+                    roots.resolve_existing(mixed.to_str().unwrap()).unwrap().0,
+                    file
+                );
+            }
+        }
+        assert!(roots.resolve_existing("../outside/config.json").is_err());
+        let link = work.join("linked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&file, work.join("link")).unwrap();
+            assert!(roots.resolve_existing("link").is_err());
+            symlink(&outside, &link).unwrap();
+        }
+        // A Windows junction exercises redirection without SeCreateSymbolicLinkPrivilege.
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(dunce::simplified(&link))
+            .arg(dunce::simplified(&outside))
+            .status()
+            .unwrap()
+            .success());
+        let redirected = link.join("config.json");
+        assert!(roots
+            .resolve_existing(redirected.to_str().unwrap())
+            .is_err());
+        assert!(roots
+            .resolve_new(link.join("new.txt").to_str().unwrap())
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"before\n");
+        assert!(!target.exists());
     }
 
     #[test]

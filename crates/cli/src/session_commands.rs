@@ -1306,26 +1306,26 @@ async fn compact_automatic(
 }
 
 fn normalize_dir_key(path: &str) -> String {
-    let trimmed = path.strip_prefix(r"\\?\").unwrap_or(path);
     #[cfg(windows)]
     {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+        path.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_owned()
+        path.to_owned()
     }
 }
 
 fn format_directories(workspace: &std::path::Path, folders: &[String]) -> String {
+    use deepseek_code_core::fs::display_paths;
     let primary = workspace.display().to_string();
-    let primary_clean = primary.strip_prefix(r"\\?\").unwrap_or(&primary);
+    let primary_clean = display_paths(&primary);
     let mut added = Vec::new();
-    let mut seen = std::collections::HashSet::from([normalize_dir_key(primary_clean)]);
+    let mut seen = std::collections::HashSet::from([normalize_dir_key(&primary_clean)]);
     for folder in folders {
-        let display = folder.strip_prefix(r"\\?\").unwrap_or(folder);
-        if seen.insert(normalize_dir_key(display)) {
-            added.push(display.to_owned());
+        let display = display_paths(folder);
+        if seen.insert(normalize_dir_key(&display)) {
+            added.push(display);
         }
     }
     let total = 1 + added.len();
@@ -1482,6 +1482,15 @@ mod tests {
 
     #[test]
     fn format_directories_deduplicates_primary_and_labels_added_entries() {
+        let unc = format_directories(
+            std::path::Path::new(r"\\?\UNC\server\repo"),
+            &[r"\\server\repo".into(), r"\\?\C:\src".into()],
+        );
+        assert_eq!(
+            unc,
+            "Directories (2)\n  1. [primary] \\\\server\\repo\n  2. [added]   C:\\src"
+        );
+
         let primary = std::path::Path::new("/workspace/main");
         let single = format_directories(primary, &["/workspace/main".into()]);
         assert_eq!(

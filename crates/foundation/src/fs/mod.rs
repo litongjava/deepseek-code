@@ -9,6 +9,30 @@ pub mod directories;
 mod file_lock;
 pub use file_lock::{lock_file, try_lock_file, unlock_file};
 
+/// Render drive and UNC paths in human-readable text. Keep the original paths
+/// for filesystem operations, identity checks and structured records.
+pub fn display_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(r"\\?\") {
+        return text.into();
+    }
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\\\\\?\\(?:([A-Za-z]:[\\/])|(?i:UNC)\\)").unwrap()
+    });
+    PREFIX.replace_all(text, |caps: &regex::Captures<'_>| {
+        caps.get(1).map_or(r"\\", |drive| drive.as_str()).to_owned()
+    })
+}
+
+#[test]
+fn display_paths_handles_multiple_drives_and_unc_without_changing_devices() {
+    assert_eq!(
+        display_paths(r"from '\\?\C:\文 件' to \\?\UNC\host\share and \\?\d:\dst"),
+        r"from 'C:\文 件' to \\host\share and d:\dst"
+    );
+    let other = r"\\?\Volume{abc}\a \\host\share \\?\literal";
+    assert_eq!(display_paths(other), other);
+}
+
 #[cfg(windows)]
 pub fn windows_file_id(file: &fs::File) -> Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;

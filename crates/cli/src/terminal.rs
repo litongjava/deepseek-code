@@ -155,10 +155,13 @@ pub fn screen_reader() -> bool {
 }
 /// A path with the home directory shortened to `~`, for display.
 pub fn home_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let display = deepseek_code_core::fs::display_paths(&raw);
+    let path = std::path::Path::new(display.as_ref());
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(std::path::Path::to_path_buf)) {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
         Some(relative) => format!("~{}{}", std::path::MAIN_SEPARATOR, relative.display()),
-        None => path.display().to_string(),
+        None => display.into_owned(),
     }
 }
 
@@ -607,6 +610,7 @@ pub(crate) fn print_recorded_prompt(text: &str) -> std::io::Result<()> {
 
 fn print_local(text: &str, wrap: bool) -> std::io::Result<()> {
     use std::io::Write;
+    let text = deepseek_code_core::fs::display_paths(text);
     release_handoff();
     let mut history = scrollback::Scrollback::take();
     let mut out = crate::terminal_output::stderr_locked();

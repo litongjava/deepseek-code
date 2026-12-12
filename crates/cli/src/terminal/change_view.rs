@@ -418,6 +418,8 @@ pub(crate) fn running_tool_call(label: &str, number: Option<usize>) -> Line {
 
 /// The header of a finished tool call: `● Bash(ls -la) · 0.1s`.
 pub fn tool_call(label: &str, detail: &str, failed: bool) -> Line {
+    let label = deepseek_code_core::fs::display_paths(label);
+    let label = label.as_ref();
     let marker_style = if failed {
         Style::Failure
     } else {
