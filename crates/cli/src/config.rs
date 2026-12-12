@@ -190,6 +190,11 @@ pub(crate) fn default_max_tokens(model: &str) -> u32 {
 
 /// Known context windows for CLI model defaults.
 pub(crate) fn default_context_window(model: &str) -> Option<u32> {
+    let id = model.rsplit("::").next().unwrap_or(model);
+    let id = id.rsplit('/').next().unwrap_or(id);
+    if id.to_ascii_lowercase().starts_with("gpt-") {
+        return Some(258_000);
+    }
     if let Some(limit) =
         deepseek_code_core::native_engine::token_counter::TokenCounter::default_context_window(model)
     {
@@ -811,14 +816,21 @@ mod budget_tests {
     }
 
     #[test]
-    fn astra_context_template_uses_256k_without_changing_output_budget() {
-        assert_eq!(default_context_window("gpt-6-astra"), Some(256_000));
-        assert_eq!(default_context_window("gpt-6.2-astra"), Some(258_000));
-        let provider = provider_template("gpt-6-astra");
-        assert_eq!(provider.models[0].context_window, Some(256_000));
-        assert_eq!(provider.models[0].max_tokens, Some(8192));
-        let provider_6_2 = provider_template("gpt-6.2-astra");
-        assert_eq!(provider_6_2.models[0].context_window, Some(258_000));
+    fn gpt_templates_default_to_258k_without_changing_output_budget() {
+        for id in [
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "proxy::openai/GPT-future",
+        ] {
+            let provider = provider_template(id);
+            assert_eq!(provider.models[0].context_window, Some(258_000), "{id}");
+        }
+        assert_eq!(
+            provider_template("gpt-6.3-astra").models[0].max_tokens,
+            Some(8192)
+        );
+        assert_eq!(default_context_window("not-gpt-future"), None);
     }
 
     #[test]
@@ -830,7 +842,7 @@ mod budget_tests {
         assert_eq!(default_max_tokens("claude-3-opus-20240229"), 4096);
         assert_eq!(default_max_tokens("gpt-4o"), 8192);
         assert_eq!(default_context_window("deepseek-flash"), Some(1_048_576));
-        assert_eq!(default_context_window("gpt-4o"), None);
+        assert_eq!(default_context_window("gpt-4o"), Some(258_000));
         assert_eq!(default_context_window("kimi-k3.1-pro"), Some(1_048_576));
         assert_eq!(provider_template("kimi-k3.1-pro").models[0].supports_vision, None);
     }

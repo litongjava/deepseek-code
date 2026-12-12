@@ -576,7 +576,44 @@ struct ProviderModelsState {
     provider_id: String,
     filter: String,
     selected: usize,
+    edit: Option<ContextEdit>,
     error: Option<String>,
+}
+
+struct ContextEdit {
+    model_id: String,
+    input: String,
+}
+
+impl ContextEdit {
+    fn save(&self, paths: &RuntimePaths, provider_id: &str) -> Result<Option<u32>> {
+        let context_window = parse_context_budget(&self.input)?;
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        manager.reload()?;
+        let model = manager
+            .get_provider_mut(provider_id)
+            .filter(|p| p.enabled)
+            .context("Provider not found")?
+            .models
+            .iter_mut()
+            .find(|m| m.enabled && m.id == self.model_id)
+            .context("Model not found")?;
+        model.context_window = context_window;
+        manager.save()?;
+        Ok(context_window)
+    }
+}
+
+fn parse_context_budget(input: &str) -> Result<Option<u32>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: u32 = trimmed
+        .parse()
+        .context("Context budget must be a positive integer")?;
+    ensure!(value > 0, "Context budget must be positive");
+    Ok(Some(value))
 }
 
 struct FetchedModelsState {
@@ -702,15 +739,7 @@ impl ModelConfirmState {
     }
 
     fn parsed_context(&self) -> Result<Option<u32>> {
-        let trimmed = self.context_input.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let value: u32 = trimmed
-            .parse()
-            .context("Context budget must be a positive integer")?;
-        ensure!(value > 0, "Context budget must be positive");
-        Ok(Some(value))
+        parse_context_budget(&self.context_input)
     }
 
     fn parsed_max_output(&self) -> Result<Option<u32>> {
@@ -1632,6 +1661,28 @@ fn render_provider_models(
         .unwrap_or_else(|| format!("  models of {}", view.provider_id));
     lines.push((clipped(&title, width), TextStyle::Muted));
     lines.push((String::new(), TextStyle::Plain));
+    if let Some(edit) = &view.edit {
+        lines.push((
+            clipped(&format!("  Model: {}", edit.model_id), width),
+            TextStyle::Plain,
+        ));
+        let row = lines.len();
+        let field = format!("  Context budget: {}", edit.input);
+        let col = field.len().min(width.saturating_sub(1));
+        lines.push((clipped(&field, width), TextStyle::Selected));
+        lines.push((
+            clipped("  Tokens; leave blank for default", width),
+            TextStyle::Muted,
+        ));
+        if let Some(error) = &view.error {
+            lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
+        }
+        lines.push((
+            clipped("  [ enter save ] · [ esc cancel ]", width),
+            TextStyle::Muted,
+        ));
+        return (lines, row, col);
+    }
     let filter_row = lines.len();
     let filter_line = format!("  filter: {}", view.filter);
     let cursor_col = UnicodeWidthStr::width(filter_line.as_str()).min(width.saturating_sub(1));
@@ -1706,7 +1757,7 @@ fn render_provider_models(
     lines.push((String::new(), TextStyle::Plain));
     lines.push((
         clipped(
-            "  [ enter use ] \u{b7} [ ^a fetch models ] \u{b7} [ ^n Manual add ] \u{b7} [ ^d Delete ] \u{b7} [ esc back ] \u{b7} type to filter",
+            "  [ ^e Edit context budget ] \u{b7} [ enter use ] \u{b7} [ ^a fetch models ] \u{b7} [ ^n Manual add ] \u{b7} [ ^d Delete ] \u{b7} [ esc back ] \u{b7} type to filter",
             width,
         ),
         TextStyle::Muted,
@@ -2292,8 +2343,17 @@ fn handle_paste(state: &mut PanelState, text: &str) {
             FormField::Api | FormField::Protocol => {}
         },
         View::ProviderModels(view) => {
-            view.filter.push_str(text);
-            view.selected = 0;
+            if let Some(edit) = &mut view.edit {
+                if text.bytes().all(|b| b.is_ascii_digit()) {
+                    edit.input.push_str(text);
+                    view.error = None;
+                } else {
+                    view.error = Some("Context budget must contain only digits".into());
+                }
+            } else {
+                view.filter.push_str(text);
+                view.selected = 0;
+            }
         }
         View::FetchedModels(fetched) => {
             fetched.filter.push_str(text);
@@ -2473,6 +2533,7 @@ async fn handle_overview_key(
                     Some(OverviewItem::Connected(p)) => {
                         state.view = View::ProviderModels(ProviderModelsState {
                             provider_id: p.id.clone(),
+                            edit: None,
                             filter: String::new(),
                             selected: 0,
                             error: None,
@@ -2709,10 +2770,46 @@ async fn handle_provider_models_key(
     code: KeyCode,
     control: bool,
 ) -> Result<Action> {
-    let provider_id = match &state.view {
-        View::ProviderModels(view) => view.provider_id.clone(),
-        _ => return Ok(Action::Continue),
+    let View::ProviderModels(view) = &mut state.view else {
+        return Ok(Action::Continue);
     };
+    let provider_id = view.provider_id.clone();
+    if let Some(edit) = &mut view.edit {
+        view.error = None;
+        match code {
+            KeyCode::Esc => view.edit = None,
+            KeyCode::Backspace => {
+                edit.input.pop();
+            }
+            KeyCode::Char(ch) if !control && ch.is_ascii_digit() => edit.input.push(ch),
+            KeyCode::Enter => match edit.save(paths, &provider_id) {
+                Ok(context_window) => {
+                    if let Some(model) = state
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == provider_id)
+                        .and_then(|p| {
+                            p.models
+                                .iter_mut()
+                                .find(|m| m.enabled && m.id == edit.model_id)
+                        })
+                    {
+                        model.context_window = context_window;
+                    }
+                    if let Err(error) = session
+                        .refresh_model_context(&provider_id, &edit.model_id, context_window)
+                        .await
+                    {
+                        view.error = Some(format!("Saved, but session refresh failed: {error:#}"));
+                    }
+                    view.edit = None;
+                }
+                Err(error) => view.error = Some(format!("{error:#}")),
+            },
+            _ => {}
+        }
+        return Ok(Action::Continue);
+    }
     let Some(provider) = state.providers.iter().find(|p| p.id == provider_id).cloned() else {
         state.view = View::Overview;
         return Ok(Action::Continue);
@@ -2723,7 +2820,7 @@ async fn handle_provider_models_key(
         return Ok(Action::Continue);
     }
 
-    if control {
+    if control && code != KeyCode::Char('e') {
         match code {
             KeyCode::Char('a') => {
                 let draft = ConnectionDraft::from_provider(&provider);
@@ -2806,6 +2903,15 @@ async fn handle_provider_models_key(
     view.selected = selected;
 
     match code {
+        KeyCode::Char('e') if control => {
+            view.edit = models.get(selected).map(|model| ContextEdit {
+                model_id: model.id.clone(),
+                input: model
+                    .context_window
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            });
+        }
         KeyCode::Up => view.selected = selected.saturating_sub(1),
         KeyCode::Down => {
             view.selected = (selected + 1).min(models.len().saturating_sub(1));
@@ -2880,6 +2986,7 @@ fn handle_fetched_models_key(
                 let provider_id = fetched.draft.resolved_id();
                 state.view = View::ProviderModels(ProviderModelsState {
                     provider_id,
+                    edit: None,
                     filter: String::new(),
                     selected: 0,
                     error: None,
@@ -3047,6 +3154,7 @@ async fn handle_model_confirm_key(
             } else if confirm.from_existing_provider {
                 state.view = View::ProviderModels(ProviderModelsState {
                     provider_id: confirm.draft.resolved_id(),
+                    edit: None,
                     filter: String::new(),
                     selected: 0,
                     error: None,
@@ -3189,6 +3297,7 @@ async fn handle_confirm_delete_key(
             if let View::ConfirmDelete(DeleteTarget::Model { provider_id, .. }) = prev {
                 state.view = View::ProviderModels(ProviderModelsState {
                     provider_id,
+                    edit: None,
                     filter: String::new(),
                     selected: 0,
                     error: None,
@@ -3225,6 +3334,7 @@ async fn handle_confirm_delete_key(
                         state.reload(paths, session)?;
                         state.view = View::ProviderModels(ProviderModelsState {
                             provider_id,
+                            edit: None,
                             filter: String::new(),
                             selected: 0,
                             error: None,
@@ -3250,6 +3360,113 @@ mod tests {
         p.api_key = Some("sk-test".into());
         apply_protocol_to_provider(&mut p, protocol, protocol.default_wire_protocol());
         p
+    }
+
+    #[test]
+    fn context_edit_rejects_invalid_or_missing_targets_and_clears_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        provider.models[0].context_window = Some(128_000);
+        let mut edit = ContextEdit {
+            model_id: provider.models[0].id.clone(),
+            input: String::new(),
+        };
+        ConfigManager::new(paths.data_dir.clone())
+            .add_provider(provider)
+            .unwrap();
+        let mut expected = paths.read_config().unwrap();
+        for invalid in ["0", "-1", "1.5", "4294967296"] {
+            edit.input = invalid.into();
+            assert!(edit.save(&paths, "target").is_err());
+        }
+        edit.input.clear();
+        assert!(edit.save(&paths, "missing").is_err());
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+        assert_eq!(edit.save(&paths, "target").unwrap(), None);
+        expected.providers.last_mut().unwrap().models[0].context_window = None;
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+    }
+
+    #[tokio::test]
+    async fn context_edit_saves_only_filtered_model_and_preserves_selection_on_cancel() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        let mut shared = provider.models[0].clone();
+        shared.id = "shared".into();
+        shared.name = "Match two".into();
+        shared.context_window = None;
+        let mut first = shared.clone();
+        first.id = "match-one".into();
+        first.name = "First".into();
+        first.context_window = Some(64_000);
+        provider.models.push(first);
+        provider.models.push(shared);
+        let mut other = provider.clone();
+        other.id = "other".into();
+        other.name = "Other".into();
+        ConfigManager::new(paths.data_dir.clone())
+            .update_config(|c| {
+                c.providers = vec![other, provider];
+                c.default_provider_id = Some("other".into());
+            })
+            .unwrap();
+        let selection = interactive_config::select(&paths, "other", "shared").unwrap();
+        let cli = crate::args::Cli::parse_from(["dcl", "--print"]);
+        let mut session = Session::open(&cli, &paths, selection, None).await.unwrap();
+        let mut state = PanelState::load(&paths, &session).unwrap();
+        state.view = View::ProviderModels(ProviderModelsState {
+            provider_id: "target".into(),
+            filter: "match".into(),
+            selected: 1,
+            edit: None,
+            error: None,
+        });
+        let mut screen = Screen::default();
+        macro_rules! key {
+            ($code:expr, $control:expr) => {
+                handle_provider_models_key(
+                    &paths,
+                    &mut session,
+                    &mut state,
+                    &mut screen,
+                    $code,
+                    $control,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let mut expected = paths.read_config().unwrap();
+        key!(KeyCode::Char('e'), true);
+        for ch in "1050000".chars() {
+            key!(KeyCode::Char(ch), false);
+        }
+        key!(KeyCode::Enter, false);
+        expected.providers[1].models[2].context_window = Some(1_050_000);
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+        assert_eq!(session.binding_state().provider_id, "other");
+        assert_eq!(session.binding_state().model, "shared");
+
+        key!(KeyCode::Char('e'), true);
+        let (lines, row, col) = render(&state, 80, 24);
+        assert_eq!(lines[row].0, "  Context budget: 1050000");
+        assert_eq!(col, lines[row].0.len());
+        key!(KeyCode::Backspace, false);
+        handle_paste(&mut state, "2");
+        assert_eq!(render(&state, 80, 24).0[row].0, "  Context budget: 1050002");
+        key!(KeyCode::Esc, false);
+        let View::ProviderModels(view) = &state.view else {
+            panic!("expected models list");
+        };
+        assert!(view.edit.is_none());
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter, "match");
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
     }
 
     #[test]
@@ -3576,10 +3793,10 @@ mod tests {
         assert_eq!(draft.effective_wire_protocol(), "openai-codex-responses");
 
         let mut confirm = ModelConfirmState::manual(draft, None, false, None);
-        confirm.model_id = "gpt-6.2-astra".into();
+        confirm.model_id = "gpt-6.3-astra".into();
         let (provider_id, model_id) = save_provider_and_models(&paths, &confirm).unwrap();
         assert_eq!(provider_id, "codex-proxy");
-        assert_eq!(model_id, "gpt-6.2-astra");
+        assert_eq!(model_id, "gpt-6.3-astra");
 
         let saved = paths.read_config().unwrap();
         let provider = saved
@@ -3588,6 +3805,7 @@ mod tests {
             .find(|p| p.id == "codex-proxy")
             .unwrap();
         assert_eq!(provider.provider_type, "openai");
+        assert_eq!(provider.models[0].context_window, Some(258_000));
         assert_eq!(
             provider.models[0].api.as_deref(),
             Some("openai-codex-responses")

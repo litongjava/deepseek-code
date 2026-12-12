@@ -808,6 +808,32 @@ impl Session {
         self.binding.install(next)
     }
 
+    pub(crate) async fn refresh_model_context(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        context_window: Option<u32>,
+    ) -> Result<()> {
+        let state = self.binding_state();
+        if state.observation_only || state.provider_id != provider_id || state.model != model_id {
+            return Ok(());
+        }
+        // Keep this session's other model overrides when publishing to the worker.
+        let mut next = (*state).clone();
+        let model = next
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .and_then(|p| p.models.iter_mut().find(|m| m.id == model_id))
+            .context("Selected model missing")?;
+        if model.context_window != context_window {
+            model.context_window = context_window;
+            self.publish_selection(next, None).await?;
+            self.real_providers = Some(self.binding_state().providers.clone());
+        }
+        Ok(())
+    }
+
     pub async fn set_fast(&mut self, enabled: bool) -> Result<()> {
         let state = self.binding.read().context("Missing session binding")?;
         anyhow::ensure!(
@@ -6236,15 +6262,37 @@ mod event_tests {
             .any(|row| row.instance_id == second_instance && row.lifecycle == Lifecycle::Closed));
     }
 
-    /// One provider entry for the coordination lifecycle fixtures.
-    #[cfg(target_os = "linux")]
-    fn lc_selection() -> Selection {
+    fn fixture_selection() -> Selection {
         let provider = serde_json::from_value(json!({"id":"fixture","name":"Fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","enabled":true,"models":[{"id":"fixture","name":"Fixture","enabled":true,"supports_vision":false,"supports_web_search":false}]})).unwrap();
         Selection {
             providers: vec![provider],
             provider_id: "fixture".into(),
             model: "fixture".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn model_context_edit_refreshes_only_the_active_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        let cli = Cli::try_parse_with_mode_source(["dcl"])?;
+        let mut session = Session::open(&cli, &paths, fixture_selection(), None).await?;
+        let initial = session.binding_state();
+        for (provider, model) in [("other", "fixture"), ("fixture", "other")] {
+            session
+                .refresh_model_context(provider, model, Some(123))
+                .await?;
+        }
+        assert_eq!(session.binding_state().generation, initial.generation);
+        session
+            .refresh_model_context("fixture", "fixture", Some(1_050_000))
+            .await?;
+        assert_eq!(session.context_window().await, Some(1_050_000));
+        session
+            .refresh_model_context("fixture", "fixture", None)
+            .await?;
+        assert_eq!(session.context_window().await, None);
+        session.close().await
     }
 
     /// An opted-in data directory plus the explicit absolute coordination root.
@@ -6299,7 +6347,7 @@ mod event_tests {
         id: &str,
         dir: &std::path::Path,
     ) -> Session {
-        let mut session = Session::open(cli, paths, lc_selection(), Some(id))
+        let mut session = Session::open(cli, paths, fixture_selection(), Some(id))
             .await
             .unwrap();
         let prepared = crate::local_coordination::prepare_startup(cli, paths, Some(dir)).await;
