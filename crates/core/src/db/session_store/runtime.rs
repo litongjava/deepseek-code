@@ -562,6 +562,8 @@ mod inspection_tests {
     fn removed_add_dir_still_requires_trust_for_the_excluded_folder() {
         let fixture = Fixture::new();
         let added = fixture.root.path().join("docs");
+        // The private fixture owns the only session with this fresh ID. Admit it
+        // once, then keep that shard across the change to the folder's trust.
         let shard = fixture.stores.open_session(&fixture.id).unwrap();
         fixture
             .stores
