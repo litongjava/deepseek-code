@@ -5,6 +5,7 @@
 mod api_failure_diagnostics;
 mod background_failure_diagnostics;
 mod code_review;
+mod codex_websocket;
 mod context_accounting;
 mod deepseek_harness_headers;
 mod request_recording;

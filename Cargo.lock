@@ -2255,6 +2255,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
