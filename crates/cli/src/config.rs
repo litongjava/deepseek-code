@@ -5,7 +5,9 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use deepseek_code_core::{
     config::{assistant_name, ConfigManager, ModelConfig, ProviderConfig},
-    native_engine::provider_manager::{ApiFormat, Provider},
+    native_engine::provider_manager::{
+        one_million_context_base, resolve_model_selection, ApiFormat, Provider,
+    },
     runtime::{provider_from_config, RuntimePaths},
 };
 use serde_json::{json, Value};
@@ -122,7 +124,8 @@ pub(crate) fn save_default_effort(paths: &RuntimePaths, effort: Option<&str>) ->
 pub fn default_model(paths: &RuntimePaths) -> Option<(String, String)> {
     let prefs = preferences(paths).ok()?;
     let saved = prefs["model"].as_str()?;
-    let (provider, model) = saved.split_once("::")?;
+    let (provider, model) = split_model(saved);
+    let provider = provider?;
     (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
 }
 
@@ -259,6 +262,29 @@ pub(crate) fn provider_template(model: &str) -> ProviderConfig {
     }
 }
 
+fn split_model(model: &str) -> (Option<&str>, &str) {
+    model
+        .split_once("::")
+        .map(|(p, m)| (Some(p), m))
+        .unwrap_or((None, model))
+}
+
+// Literal catalog IDs take precedence over both aliases and the [1m] modifier.
+fn resolve_model_id(raw: &str, known: impl Fn(&str) -> bool) -> String {
+    if known(raw) {
+        return raw.to_owned();
+    }
+    if let Some(base) = one_million_context_base(raw) {
+        let id = if known(base) {
+            base.to_owned()
+        } else {
+            ApiConfig::resolve_model_alias(base)
+        };
+        return format!("{id}[1m]");
+    }
+    ApiConfig::resolve_model_alias(raw)
+}
+
 pub fn select(
     cli: &Cli,
     paths: &RuntimePaths,
@@ -304,21 +330,20 @@ pub fn select(
         .model
         .as_deref()
         .or(resumed_model)
-        .or_else(|| prefs["model"].as_str().filter(|saved| {
-            cli.provider.as_deref().is_none_or(|explicit| {
-                saved.split_once("::").is_some_and(|(provider, _)| provider == explicit)
+        .or_else(|| {
+            prefs["model"].as_str().filter(|saved| {
+                cli.provider
+                    .as_deref()
+                    .is_none_or(|explicit| split_model(saved).0 == Some(explicit))
             })
-        }))
+        })
         .or(first_model)
         .unwrap_or(if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
             "deepseek-flash"
         } else {
             "sonnet"
         });
-    let (qualified_provider, raw_model) = model
-        .split_once("::")
-        .map(|(p, m)| (Some(p), m))
-        .unwrap_or((None, model));
+    let (qualified_provider, raw_model) = split_model(model);
     if let (Some(explicit), Some(qualified)) = (cli.provider.as_deref(), qualified_provider) {
         ensure!(
             explicit == qualified,
@@ -326,25 +351,26 @@ pub fn select(
         );
     }
     let selected_provider = qualified_provider.or(selected_provider);
-    let model = if providers
-        .iter()
-        .any(|p| p.enabled && selected_provider.is_none_or(|id|id==p.id) && p.models.iter().any(|m| m.enabled && m.id == raw_model))
-    {
-        raw_model.to_owned()
-    } else {
-        if let Some(base)=deepseek_code_core::native_engine::provider_manager::one_million_context_base(raw_model){
-            let known=providers.iter().any(|p|p.enabled&&selected_provider.is_none_or(|id|id==p.id)&&p.models.iter().any(|m|m.enabled&&m.id==base));
-            format!("{}[1m]",if known {base.to_owned()}else{ApiConfig::resolve_model_alias(base)})
-        }else{ApiConfig::resolve_model_alias(raw_model)}
+    let known = |model: &str| {
+        providers.iter().any(|p| {
+            p.enabled
+                && selected_provider.is_none_or(|id| id == p.id)
+                && p.models.iter().any(|m| m.enabled && m.id == model)
+        })
     };
-    let exact=providers.iter().any(|p|p.enabled&&selected_provider.is_none_or(|id|id==p.id)&&p.models.iter().any(|m|m.enabled&&m.id==model));
+    let model = resolve_model_id(raw_model, known);
+    let exact = known(&model);
     let matching: Vec<usize> = providers
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             p.enabled
                 && selected_provider.map_or(true, |id| p.id == id)
-                && if exact {p.models.iter().any(|m|m.enabled&&m.id==model)}else{deepseek_code_core::native_engine::provider_manager::resolve_model_selection(&p.models,&model).is_some()}
+                && if exact {
+                    p.models.iter().any(|m| m.enabled && m.id == model)
+                } else {
+                    resolve_model_selection(&p.models, &model).is_some()
+                }
         })
         .map(|(i, _)| i)
         .collect();
@@ -494,6 +520,93 @@ pub(crate) fn set_memory_switch(paths: &RuntimePaths, scope: &str, enabled: bool
     memory_files::save_config(&context, &config)
 }
 
+fn choices<'a>(mut ids: impl Iterator<Item = &'a str>, empty: &str) -> String {
+    let mut names = ids.by_ref().take(5).collect::<Vec<_>>();
+    if names.is_empty() {
+        return empty.into();
+    }
+    if ids.next().is_some() {
+        names.push("…");
+    }
+    names.join(", ")
+}
+
+// Validate against the startup catalog without requiring credentials. Only the
+// CLI-managed provider can be created or extended by `config set model`.
+fn configured_model(paths: &RuntimePaths, id: &str, raw: &str) -> Result<Option<String>> {
+    ensure!(
+        !id.is_empty() && !raw.trim().is_empty() && !raw.contains("::"),
+        "Expected provider::model with a single provider and model ID"
+    );
+    let providers = paths.providers()?;
+    let provider = providers.iter().find(|p| p.id == id);
+    if id == "cli" && provider.is_none() {
+        return Ok(None);
+    }
+    let provider = provider.filter(|p| p.enabled).with_context(|| {
+        let available = choices(
+            providers
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id.as_str()),
+            "none; use /provider add",
+        );
+        format!("Provider {id} not found or disabled. Available providers: {available}")
+    })?;
+    let models = &provider.models;
+    let model = resolve_model_id(raw, |name| models.iter().any(|m| m.enabled && m.id == name));
+    if resolve_model_selection(models, &model).is_some() {
+        return Ok(Some(model));
+    }
+    let base = one_million_context_base(&model).unwrap_or(&model);
+    if id == "cli"
+        && !models
+            .iter()
+            .any(|m| m.id == model || m.id == raw || m.id == base)
+    {
+        return Ok(None);
+    }
+    let available = choices(
+        models.iter().filter(|m| m.enabled).map(|m| m.id.as_str()),
+        "none; use /provider edit",
+    );
+    bail!("Model {raw} not found or disabled in {id}. Enabled models: {available}")
+}
+
+fn save_cli_provider(manager: &mut ConfigManager, provider: ProviderConfig) -> Result<()> {
+    manager.update_config(|c| {
+        c.providers.retain(|p| p.id != "cli");
+        c.providers.push(provider);
+    })
+}
+
+fn set_model(paths: &RuntimePaths, value: &str) -> Result<String> {
+    let (provider, raw) = split_model(value);
+    let existing = match provider {
+        Some(id) => configured_model(paths, id, raw)?,
+        None => None,
+    };
+    let model = if let Some(model) = existing {
+        model
+    } else {
+        preferences(paths)?; // Reject malformed preferences before writing config.json.
+        let model = ApiConfig::resolve_model_alias(raw);
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        let mut cli = manager
+            .get_provider("cli")
+            .cloned()
+            .unwrap_or_else(|| provider_template(&model));
+        if !cli.models.iter().any(|m| m.id == model) {
+            cli.models.push(provider_template(&model).models.remove(0));
+        }
+        save_cli_provider(&mut manager, cli)?;
+        model
+    };
+    let id = provider.unwrap_or("cli");
+    save_default_model(paths, id, &model)?;
+    Ok(format!("Updated model: {id}::{model}"))
+}
+
 pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
     paths.read_config()?; // Never overwrite a malformed Desktop config with defaults.
     match action {
@@ -618,30 +731,25 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 eprintln!("{} {key}", if cleared { "Cleared" } else { "Updated" });
                 return Ok(());
             }
+            if key == "model" {
+                eprintln!("{}", set_model(paths, value)?);
+                return Ok(());
+            }
             ensure!(
-                ["model", "base_url", "api_format", "api_key", "max_tokens"]
-                    .contains(&key.as_str()),
+                ["base_url", "api_format", "api_key", "max_tokens"].contains(&key.as_str()),
                 "Unsupported setting: {key}"
             );
-            let mut prefs = preferences(paths)?;
+            let prefs = preferences(paths)?;
+            let saved = prefs["model"].as_str().unwrap_or("sonnet");
+            let (provider, raw) = split_model(saved);
+            // Never copy a malformed, multiply qualified preference into the catalog.
+            let model = if raw.contains("::") { "sonnet" } else { raw };
             let mut manager = ConfigManager::new(paths.data_dir.clone());
-            let model = if key == "model" {
-                value.as_str()
-            } else {
-                prefs["model"].as_str().unwrap_or("sonnet")
-            };
             let mut p = manager
                 .get_provider("cli")
                 .cloned()
                 .unwrap_or_else(|| provider_template(model));
             match key.as_str() {
-                "model" => {
-                    let model = ApiConfig::resolve_model_alias(value);
-                    if !p.models.iter().any(|m| m.id == model) {
-                        p.models.push(provider_template(&model).models.remove(0));
-                    }
-                    prefs["model"] = json!(format!("cli::{model}"));
-                }
                 "base_url" => {
                     ensure!(
                         value.starts_with("https://") || value.starts_with("http://"),
@@ -666,12 +774,14 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 }
                 _ => unreachable!(),
             }
-            manager.update_config(|c| {
-                c.providers.retain(|p| p.id != "cli");
-                c.providers.push(p);
-            })?;
-            save_preferences(paths, &prefs)?;
-            eprintln!("Updated {key}");
+            save_cli_provider(&mut manager, p)?;
+            if provider.is_some_and(|id| id != "cli") {
+                eprintln!(
+                    "Updated {key} for the CLI provider, not the current default model ({saved})"
+                );
+            } else {
+                eprintln!("Updated {key}");
+            }
         }
         ConfigCommands::Memory { scope, state } => {
             if let (Some(scope), Some(state)) = (scope, state) {
@@ -845,6 +955,168 @@ mod budget_tests {
             assert!(!default_supports_vision(model));
         }
         assert!(default_supports_vision("qwen3-vl-235b"));
+    }
+}
+
+#[cfg(test)]
+mod set_model_tests {
+    use super::*;
+    use std::fs;
+
+    fn set(paths: &RuntimePaths, key: &str, value: &str) -> Result<()> {
+        run(
+            paths,
+            &ConfigCommands::Set {
+                key: key.into(),
+                value: value.into(),
+            },
+        )
+    }
+
+    fn catalog(paths: &RuntimePaths) -> Result<()> {
+        let mut proxy = provider_template("gpt-6.3-astra");
+        proxy.id = "proxy".into();
+        let mut disabled = provider_template("off").models.remove(0);
+        disabled.enabled = false;
+        proxy.models.push(disabled);
+        let mut other = provider_template("sonnet");
+        other.id = "other".into();
+        let mut offline = proxy.clone();
+        offline.id = "offline".into();
+        offline.enabled = false;
+        ConfigManager::new(paths.data_dir.clone())
+            .update_config(|config| config.providers = vec![proxy, other, offline])?;
+        save_preferences(
+            paths,
+            &json!({"model":"proxy::gpt-6.3-astra", "effort":"high"}),
+        )
+    }
+
+    #[test]
+    fn qualified_selection_only_changes_the_preference_without_needing_a_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        catalog(&paths)?;
+        let config = paths.layout().config_file("config.json");
+        let original = fs::read(&config)?;
+        for (value, expected) in [
+            ("other::sonnet[1m]", "other::claude-sonnet-4-6[1m]"),
+            ("proxy::gpt-6.3-astra", "proxy::gpt-6.3-astra"),
+            ("proxy::gpt-6.3-astra[1m]", "proxy::gpt-6.3-astra[1m]"),
+        ] {
+            assert_eq!(
+                set_model(&paths, value)?,
+                format!("Updated model: {expected}")
+            );
+            assert_eq!(fs::read(&config)?, original);
+            assert_eq!(
+                preferences(&paths)?,
+                json!({"model":expected,"effort":"high"})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_disabled_selection_leaves_both_files_untouched() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        catalog(&paths)?;
+        let config = paths.layout().config_file("config.json");
+        let prefs = paths.layout().config_file("cli.json");
+        let original = (fs::read(&config)?, fs::read(&prefs)?);
+        for (value, missing, hint) in [
+            ("unknown::gpt-6.3-astra", "unknown", "proxy"),
+            ("offline::gpt-6.3-astra", "offline", "other"),
+            (
+                "proxy::claude-sonnet-4-6",
+                "claude-sonnet-4-6",
+                "gpt-6.3-astra",
+            ),
+            ("proxy::off", "off", "gpt-6.3-astra"),
+            ("proxy::off[1m]", "off[1m]", "gpt-6.3-astra"),
+            ("cli::cli::nested", "provider::model", "single"),
+        ] {
+            let error = set(&paths, "model", value).unwrap_err().to_string();
+            assert!(error.contains(missing) && error.contains(hint), "{error}");
+            assert_eq!((fs::read(&config)?, fs::read(&prefs)?), original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_cli_and_bare_models_keep_single_qualification_and_aliases() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        for (value, expected) in [
+            ("cli::custom", "custom"),
+            ("deepseek-flash", "deepseek-flash"),
+            ("sonnet", "claude-sonnet-4-6"),
+            ("cli::custom", "custom"),
+        ] {
+            set(&paths, "model", value)?;
+            assert_eq!(preferences(&paths)?["model"], format!("cli::{expected}"));
+        }
+        let config = paths.read_config()?;
+        assert_eq!(config.providers.len(), 1);
+        assert_eq!(config.providers[0].id, "cli");
+        let ids: Vec<_> = config.providers[0]
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["custom", "deepseek-flash", "claude-sonnet-4-6"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_settings_do_not_retarget_the_saved_default_or_embed_its_provider() -> Result<()> {
+        for (key, value) in [
+            ("base_url", "http://localhost:1234/v1"),
+            ("api_format", "anthropic"),
+            ("api_key", "fixture-only"),
+            ("max_tokens", "4096"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let paths = RuntimePaths::new(root.path().join("data"))?;
+            catalog(&paths)?;
+            let prefs = paths.layout().config_file("cli.json");
+            let original = fs::read(&prefs)?;
+            let before = paths.read_config()?.providers;
+            set(&paths, key, value)?;
+            assert_eq!(fs::read(prefs)?, original);
+            let mut providers = paths.read_config()?.providers;
+            let cli = providers.pop().unwrap();
+            assert_eq!(
+                serde_json::to_value(providers)?,
+                serde_json::to_value(before)?
+            );
+            assert_eq!(cli.id, "cli");
+            assert_eq!(cli.models[0].id, "gpt-6.3-astra");
+            match key {
+                "base_url" => assert_eq!(cli.base_url, value),
+                "api_format" => assert_eq!(cli.provider_type, value),
+                "api_key" => assert_eq!(cli.api_key.as_deref(), Some(value)),
+                "max_tokens" => assert_eq!(cli.models[0].max_tokens, Some(4096)),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn creating_cli_never_copies_or_repairs_a_nested_preference() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        save_default_model(&paths, "cli", "proxy::nested")?;
+        let prefs = paths.layout().config_file("cli.json");
+        let before = fs::read(&prefs)?;
+        set(&paths, "max_tokens", "4096")?;
+        assert_eq!(fs::read(prefs)?, before);
+        assert!(!paths.read_config()?.providers[0].models[0]
+            .id
+            .contains("::"));
+        Ok(())
     }
 }
 
