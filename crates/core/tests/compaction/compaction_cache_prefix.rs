@@ -1,4 +1,4 @@
-//! Wire prefix replay after restart and during a running tool loop.
+//! Compaction replays conversation and tool schemas, not main-only instructions.
 #[path = "../support/session_sql.rs"]
 mod session_sql;
 use axum::{http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
@@ -175,14 +175,13 @@ async fn scenario(api: &str, truncate: bool) {
         .unwrap();
     assert_eq!(last["role"], "assistant");
     assert!(last.to_string().contains("last answer"));
-    assert!(messages
-        .iter()
-        .find(|m| m["role"] == "user")
-        .unwrap()
-        .to_string()
-        .contains("system-reminder"));
+    assert_eq!(messages[0]["role"], "user");
+    assert!(messages[0].to_string().contains("first user input"));
+    assert!(!messages[0].to_string().contains("system-reminder"));
+    assert!(!body.to_string().contains("Custom session instructions"));
+    assert!(calls[0].1.to_string().contains("Custom session instructions"));
     assert!(!body["tools"].as_array().unwrap().is_empty());
-    assert_eq!(body, calls[0].1);
+    assert_eq!(body["tools"], calls[0].1["tools"]);
     assert_eq!(calls[1].0["x-dcl-request-kind"], "compaction");
     let rows = store.history(&id).unwrap();
     assert_eq!(&rows[..before.len()], before);
@@ -568,18 +567,47 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     };
     let system = system_header(main);
     assert!(system.to_string().contains("do not call AskUserQuestion"));
-    assert_eq!(system_header(summary), system);
+    assert!(!summary.to_string().contains("do not call AskUserQuestion"));
+    assert!(!summary.to_string().contains("# Working environment"));
+    assert!(summary.to_string().contains("Inspect note.txt"));
+    if automatic {
+        assert!(calls[3]
+            .1
+            .to_string()
+            .contains("do not call AskUserQuestion"));
+        assert_eq!(
+            calls[3]
+                .1
+                .to_string()
+                .matches("# Working environment")
+                .count(),
+            1
+        );
+    }
     if api == "anthropic" {
         let main_messages = main["messages"].as_array().unwrap();
         let summary_messages = summary["messages"].as_array().unwrap();
-        assert_eq!(&summary_messages[..main_messages.len()], main_messages);
+        let mut expected = main_messages[1..].to_vec();
+        expected.last_mut().unwrap()["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+        assert_eq!(&summary_messages[1..main_messages.len()], expected);
         assert_eq!(
             main_messages.last().unwrap()["content"][0]["cache_control"]["type"],
             "ephemeral"
         );
         let markers = |body: &Value| body.to_string().matches("\"cache_control\":").count();
         assert_eq!(markers(main), 4);
-        assert_eq!(markers(summary), 4);
+        if automatic {
+            assert!((1..=4).contains(&markers(summary)));
+        } else {
+            assert_eq!(
+                markers(summary),
+                0,
+                "no live cache breakpoints after restart"
+            );
+        }
     }
     let main_names = names(main);
     let compact_names = names(summary);
@@ -610,6 +638,8 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     if responses {
         let items = summary["input"].as_array().unwrap();
         let mut expected = main["input"].as_array().unwrap().clone();
+        expected[0] =
+            json!({"role":"user","content":[{"type":"input_text","text":"Inspect note.txt"}]});
         assert!(expected.windows(2).any(|pair| pair
             == [
                 response_message(PREAMBLE),

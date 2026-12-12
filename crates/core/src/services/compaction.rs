@@ -1492,9 +1492,11 @@ pub(crate) fn apply_persisted_boundary(
     Ok(None)
 }
 
-pub(crate) use microcompact::clear_tool_results;
 #[cfg(test)]
-use microcompact::{through as microcompact_through, CLEARED_TOOL_RESULT, MICROCOMPACT_MIN_CHARS};
+use microcompact::{
+    clear_tool_results, through as microcompact_through, CLEARED_TOOL_RESULT,
+    MICROCOMPACT_MIN_CHARS,
+};
 
 /// Replays any previously persisted microcompact cursor without advancing it,
 /// keeping the prompt prefix immutable for normal turns so Prompt Cache stays warm.
@@ -1542,6 +1544,27 @@ pub fn microcompact(
 #[cfg(test)]
 mod microcompact_tests {
     use super::*;
+
+    #[test]
+    fn pressure_only_clears_needed_delivered_results_and_keeps_the_whole_new_batch() {
+        let mut rows = vec![
+            json!({"role":"tool", "content":"old".repeat(1000)}),
+            json!({"role":"tool", "content":"second".repeat(500)}),
+            json!({"role":"assistant", "content":"running tools"}),
+        ];
+        for i in 0..12 {
+            rows.push(json!({"role":"tool", "content":format!("{i}:{}", "x".repeat(1500))}));
+        }
+        rows.push(json!({"role":"user", "content":"steer"}));
+        let original = rows.clone();
+        let size = crate::native_engine::token_counter::TokenCounter::estimate(&rows);
+        microcompact::fit_tool_results(&mut rows, size - 100);
+        assert_eq!(rows[0]["content"], CLEARED_TOOL_RESULT);
+        assert_eq!(&rows[1..], &original[1..]);
+        microcompact::fit_tool_results(&mut rows, 1);
+        assert_eq!(&rows[2..], &original[2..]);
+    }
+
     #[test]
     fn memory_replay_preserves_typed_blocks_when_clearing_old_tool_results() {
         assert_eq!(microcompact_through(0, 30, 400, Some(1000)), 0);
@@ -1577,14 +1600,16 @@ mod microcompact_tests {
                 })
             })
             .collect();
-        // Only 3 top-level messages (<= KEEP_RECENT = 10), as produced by Anthropic
-        // replay_rows for a single long assistant turn with 15 tool calls.
+        // A later assistant response proves the entire batch was delivered.
         let mut history = vec![
             json!({"role": "user", "content": "Investigate the repo"}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "Running tools"}]}),
             json!({"role": "user", "content": blocks}),
         ];
         let mut state = Microcompact::for_boundary("");
+        assert!(!microcompact::replay(&mut history, &mut state, Some(4_000)).unwrap());
+        assert_eq!(state.cleared_results, 0);
+        history.push(json!({"role":"assistant", "content":"Received"}));
         assert!(microcompact::replay(&mut history, &mut state, Some(4_000)).unwrap());
         assert_eq!(state.through, 0);
         assert_eq!(state.cleared_results, 5);

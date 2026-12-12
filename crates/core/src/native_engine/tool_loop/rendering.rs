@@ -242,10 +242,18 @@ impl ToolLoopExecutor {
     ) -> Result<RenderedHistory<M>> {
         // Saved turn context is keyed by the original content and its occurrence.
         let additions = self.message_additions(canonical);
-        let mut normalized = canonical.to_vec();
+        self.render_with_additions(canonical.to_vec(), &additions, encode)
+    }
+
+    pub(super) fn render_with_additions<M>(
+        &self,
+        mut normalized: Vec<Value>,
+        additions: &[MessageAdditions],
+        encode: WireRowEncoder<M>,
+    ) -> Result<RenderedHistory<M>> {
         self.render_history(&mut normalized)?;
         multimodal::normalize_rows(&mut normalized)?;
-        let wire_rows = encode(self, &normalized, &additions)?;
+        let wire_rows = encode(self, &normalized, additions)?;
         Ok(RenderedHistory {
             normalized,
             wire_rows,

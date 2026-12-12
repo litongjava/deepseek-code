@@ -444,7 +444,11 @@ async fn reasoning_enabled_claude_reuses_the_prefix_on_both_transports() {
                 .to_string()
                 .contains("Keep pending work"));
             assert!(messages.last().unwrap().to_string().contains("last answer"));
-            assert_eq!(body, calls[0], "{api}");
+            assert!(messages[0].to_string().contains("Original question"));
+            assert!(!body.to_string().contains("Custom session instructions"));
+            assert!(!body.to_string().contains("# Working environment"));
+            assert_eq!(body["tools"], calls[0]["tools"], "{api}");
+            assert_eq!(body["toolConfig"], calls[0]["toolConfig"], "{api}");
         }
         f.finish().await;
     }
@@ -764,7 +768,7 @@ fn save_lookup(f: &Fixture, value: &str) -> anyhow::Result<String> {
 }
 
 #[tokio::test]
-async fn compaction_replays_the_next_normal_body_on_every_protocol() -> anyhow::Result<()> {
+async fn compaction_omits_the_main_prompt_and_first_user_reminders_on_every_protocol() -> anyhow::Result<()> {
     for (format, builtin, protocol, model, key) in [
         ("openai", None, None, "chat", "messages"),
         ("anthropic", None, None, "claude-sonnet-4-5", "messages"),
@@ -875,22 +879,29 @@ async fn compaction_replays_the_next_normal_body_on_every_protocol() -> anyhow::
             assert!(instruction.to_string().contains("Keep pending work"));
             let suffix = format!(",{}", serde_json::to_string(&instruction)?);
             assert_eq!(compact.matches(&suffix).count(), 1);
-            assert_eq!(
-                compact.replacen(&suffix, "", 1),
-                std::str::from_utf8(&bodies[0])?,
+            let main: Value = serde_json::from_slice(&bodies[0])?;
+            assert!(main.to_string().contains("Custom session instructions"));
+            assert!(main.to_string().contains("# Working environment"));
+            assert!(
+                !compact.contains("Custom session instructions"),
                 "{model} {protocol:?}"
             );
+            assert!(
+                !compact.contains("# Working environment"),
+                "{model} {protocol:?}"
+            );
+            for field in ["tools", "toolConfig", "model", "stream"] {
+                assert_eq!(parsed[field], main[field], "{model} {protocol:?} {field}");
+            }
             for marker in [
                 "APPROVED_RELEASE_PLAN",
                 "DEPLOY_ONLY_AFTER_QA",
                 "STRUCTURED_DECISION",
-                "Custom session instructions",
             ] {
                 assert!(compact.contains(marker), "{model}: missing {marker}");
             }
-            for marker in ["FROZEN_PLAN_INDEX", "LATER_DISK_INDEX"] {
-                assert_eq!(compact.matches(marker).count(), 1, "{model} {marker}");
-            }
+            assert!(!compact.contains("FROZEN_PLAN_INDEX"), "{model}");
+            assert_eq!(compact.matches("LATER_DISK_INDEX").count(), 1, "{model}");
             for marker in [
                 "DISCARDED_PLAN_GATE",
                 "CURRENT_RECEIPT_INDEX",

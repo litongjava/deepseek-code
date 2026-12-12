@@ -133,7 +133,10 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
         } else {
             None
         };
-        let (host_summary, next_read) = if mode == 8 {
+        let (host_summary, next_read) = if matches!(mode, 10 | 11) {
+            let index = durable_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (false, (index == 0 || (mode == 10 && index == 1)).then_some(index))
+        } else if mode == 8 {
             let input = body["input"].to_string();
             let summary = headers.get("x-dcl-request-kind").is_some_and(|kind| kind == "compaction");
             let host_window = input.contains("HOST_SNAPSHOT_SUMMARY");
@@ -192,7 +195,12 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
             } else {
                 json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]}])
             };
-            let data = json!({"type":"response.completed","response":{"id":"response","status":"completed","output":output,"usage":{"input_tokens":80,"output_tokens":1}}});
+            let tokens = match (mode, next_read) {
+                (10, Some(1)) => 36_000,
+                (11, Some(0)) => 82_000,
+                _ => 80,
+            };
+            let data = json!({"type":"response.completed","response":{"id":"response","status":"completed","output":output,"usage":{"input_tokens":tokens,"output_tokens":1}}});
             let tool_step = read || (mode == 4 && first) || list;
             let delta = if list { format!("event: response.output_item.done\ndata: {}\n\n", json!({"type":"response.output_item.done","item":output[0]})) } else if tool_step { String::new() } else { format!("event: response.output_text.delta\ndata: {}\n\n", json!({"type":"response.output_text.delta","delta":reply})) };
             ([("Content-Type", "text/event-stream")], format!("{delta}event: response.completed\ndata: {data}\n\n")).into_response()
@@ -207,7 +215,8 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider: Provider = serde_json::from_value(json!({"id":"gateway","name":"gateway","builtin_id":"openai","api_format":"openai","base_url":format!("http://{}/tools/codex/v1",listener.local_addr().unwrap()),"api_key":"gateway-key","enabled":true,"models":[{"id":"gpt-6-astra","name":"model","api":"openai-responses","enabled":true,"supports_web_search":false,"max_tokens":if mode == 8 {21_376} else {8192},"context_window":if matches!(mode,3|7) {16000} else if mode == 8 {PRESSURE_WINDOW} else {256000}}]})).unwrap();
+    let codex = matches!(mode, 10 | 11);
+    let provider: Provider = serde_json::from_value(json!({"id":"gateway","name":"gateway","builtin_id":"openai","api_format":"openai","base_url":format!("http://{}/tools/codex/v1",listener.local_addr().unwrap()),"api_key":"gateway-key","enabled":true,"models":[{"id":"gpt-6-astra","name":"model","api":if codex {"openai-codex-responses"} else {"openai-responses"},"enabled":true,"supports_web_search":false,"max_tokens":if mode == 8 || codex {21_376} else {8192},"context_window":if matches!(mode,3|7) {16000} else if mode == 8 || codex {PRESSURE_WINDOW} else {256000}}]})).unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -226,9 +235,94 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     Fixture { dir, store, id, engine, seen, arrived, released, server }
 }
 
-// With the host context restored by 543b9515, this cut exceeds the single
-// replay budget. Consume the one native request and both fragments
-// before interpreting any remaining POST as a main request.
+#[tokio::test]
+async fn codex_pressure_after_native_boundary_uses_reported_input_and_delivers_new_results() {
+    use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+    use deepseek_code_core::native_engine::tool_loop::EngineEvent;
+    for mode in [10, 11] {
+        let Fixture {
+            dir,
+            store,
+            id,
+            engine,
+            seen,
+            server,
+            ..
+        } = fixture(mode).await;
+        compaction::compact(&engine, &store.db, &id, "gateway", "gpt-6-astra", "")
+            .await
+            .unwrap();
+        let prefs = Preferences {
+            autocompact_percent: Some(95.try_into().unwrap()),
+            ..Default::default()
+        };
+        store
+            .db
+            .open_session(&id)
+            .unwrap()
+            .write(|w| w.set_setting(PREFERENCES, &prefs))
+            .unwrap();
+        // 84k input capacity, 91.2k threshold. Either the local estimate alone
+        // exceeds capacity, or the measured input plus one new result does.
+        let size = if mode == 10 { 130_000 } else { 12_000 };
+        let data = format!(
+            "FIRST_RESULT{}\nSECOND_RESULT{}\n",
+            "a ".repeat(size / 2),
+            "b ".repeat(size / 2)
+        );
+        std::fs::write(dir.path().join("host-evidence.txt"), data).unwrap();
+        store
+            .append_prompt(&id, "Inspect both results", "typed")
+            .unwrap();
+        let mut turn = store.db.start_turn_timer(&id).unwrap();
+        let request = serde_json::from_value(json!({
+            "conversation_id":id, "messages":store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
+            "assistant_message_id":turn.ensure_segment().unwrap(), "provider_id":"gateway",
+            "model":"gpt-6-astra", "workspace_path":dir.path(), "max_tokens":12000, "max_turns":5
+        }))
+        .unwrap();
+        let mut events = engine
+            .send_message_with_history(request, false)
+            .await
+            .unwrap();
+        while let Some(event) = events.recv().await {
+            assert!(!matches!(event, EngineEvent::Error(_)), "{event:?}");
+        }
+        server.abort();
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 4, "mode {mode}");
+        assert!(calls.iter().all(|body| !body
+            .to_string()
+            .contains(compaction::microcompact::CLEARED_TOOL_RESULT)));
+        assert!(
+            calls[2]["input"].to_string().contains("FIRST_RESULT"),
+            "mode {mode}"
+        );
+        if mode == 10 {
+            assert!(calls[2]["stream"] == true);
+            let prior = calls[2]["input"].as_array().unwrap();
+            assert!(calls[3]["input"].as_array().unwrap().starts_with(prior));
+            assert!(calls[3]["input"].to_string().contains("SECOND_RESULT"));
+        } else {
+            assert!(calls[2].get("stream").is_none());
+            assert!(calls[2]["input"]
+                .to_string()
+                .contains("Inspect both results"));
+            assert!(!calls[2].to_string().contains("# Working environment"));
+            assert!(!calls[2].to_string().contains("You are deepseek code"));
+            assert_eq!(calls[3]["input"][0]["role"], "developer");
+            assert_eq!(
+                calls[3]
+                    .to_string()
+                    .matches("# Working environment")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+// Without the main prompt the fallback can fit in one request instead of fragments.
 fn assert_pressure_fragments<'a>(
     calls: &'a [Value],
     included: &[&str],
@@ -236,13 +330,22 @@ fn assert_pressure_fragments<'a>(
 ) -> &'a [Value] {
     let (native, calls) = calls.split_first().expect("one native compact request");
     assert!(native.get("stream").is_none());
+    assert!(!native.to_string().contains("You are deepseek code"));
+    assert!(!native.to_string().contains("# Working environment"));
 
-    let (fragments, remaining) = calls.split_at(2);
+    let fragmented = summary_prompt(&calls[0]).starts_with("Summarize this consecutive fragment");
+    let (fragments, remaining) = calls.split_at(if fragmented { 2 } else { 1 });
     let mut cut = String::new();
     for post in fragments {
         let text = summary_prompt(post);
-        assert!(text.starts_with("Summarize this consecutive fragment"));
-        cut.push_str(text.split_once("\n\nConversation fragment:\n").unwrap().1);
+        assert!(!text.contains("You are deepseek code"));
+        assert!(!text.contains("# Working environment"));
+        if fragmented {
+            assert!(text.starts_with("Summarize this consecutive fragment"));
+            cut.push_str(text.split_once("\n\nConversation fragment:\n").unwrap().1);
+        } else {
+            cut.push_str(text);
+        }
     }
     let native_input = native["input"].to_string();
     for marker in included {
@@ -289,7 +392,8 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
             server,
             ..
         } = fixture(8).await;
-        let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(185_000));
+        // Still require two fragments without the main prompt in the fallback.
+        let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(265_000));
         if !in_flight {
             store.append(&id, "assistant", &prefix).unwrap();
             store
@@ -411,7 +515,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
 }
 
 #[tokio::test]
-async fn host_pressure_replaces_large_tool_output_and_delivers_the_short_steer() {
+async fn host_pressure_previews_oversized_fresh_output_and_delivers_the_short_steer() {
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     let steer = "KEEP_PENDING_INSTRUCTION";
     let Fixture {
@@ -446,18 +550,15 @@ async fn host_pressure_replaces_large_tool_output_and_delivers_the_short_steer()
     let (last, earlier) = calls.split_last().unwrap();
     let main = last["input"].to_string();
     assert!(main.contains(steer));
-    assert!(
-        main.contains(compaction::microcompact::CLEARED_TOOL_RESULT),
-        "missing placeholder in {}",
-        main.chars().take(2000).collect::<String>()
-    );
+    assert!(main.contains("removable evidence!"));
+    assert!(!main.contains(compaction::microcompact::CLEARED_TOOL_RESULT));
     assert!(earlier.iter().all(|post| !post.to_string().contains(steer)));
     assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 0);
     server.abort();
 }
 
 #[tokio::test]
-async fn durable_pressure_replaces_large_tool_output_but_stops_for_oversized_input() {
+async fn durable_pressure_previews_fresh_output_but_stops_for_oversized_input() {
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     for oversized in [false, true] {
         let marker = "KEEP_PENDING_INSTRUCTION";
@@ -523,11 +624,8 @@ async fn durable_pressure_replaces_large_tool_output_but_stops_for_oversized_inp
                 .all(|post| !post.to_string().contains(marker)));
             let main = last["input"].to_string();
             assert!(main.contains(marker));
-            assert!(
-                main.contains(compaction::microcompact::CLEARED_TOOL_RESULT),
-                "missing placeholder in {}",
-                main.chars().take(2000).collect::<String>()
-            );
+            assert!(main.contains("removable evidence!"));
+            assert!(!main.contains(compaction::microcompact::CLEARED_TOOL_RESULT));
             assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 1);
         }
         server.abort();
@@ -604,7 +702,7 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
         ..
     } = fixture(8).await;
     std::fs::write(dir.path().join("host-evidence.txt"), "HOST_READ_ZERO\n").unwrap();
-    let prefix = format!("HOST_ORIGINAL {}", "a".repeat(185_000));
+    let prefix = format!("HOST_ORIGINAL {}", "a".repeat(265_000));
     let request = serde_json::from_value(json!({
         "conversation_id":id, "messages":[{"role":"user","content":prefix}],
         "provider_id":"gateway", "model":"gpt-6-astra", "workspace_path":dir.path(),
@@ -731,6 +829,9 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[0]["input"].to_string().contains(&original));
+    assert!(!requests[0].to_string().contains("You are deepseek code"));
+    assert!(!requests[0].to_string().contains("# Working environment"));
+    assert_eq!(requests[1].to_string().matches("# Working environment").count(), 1);
     assert_eq!(requests[0]["prompt_cache_key"].as_str().unwrap().len(), 32);
     assert_eq!(requests[0]["prompt_cache_key"], requests[1]["prompt_cache_key"]);
     assert_eq!(
@@ -927,16 +1028,8 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     .await
     .unwrap();
     let first = seen.lock().unwrap()[0].clone();
-    // 543b9515 reattaches missing host context in its own user message.
     let input = first["input"].as_array().unwrap();
-    assert_eq!(input.len(), 3);
-    let reminders = &input[0];
-    assert_eq!(reminders["role"], "user");
-    assert_eq!(
-        reminders["content"][0],
-        json!({"type": "input_text", "text": deepseek_code_core::prompt::experience_reminder(&[])}),
-    );
-    let frozen = reminders["content"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
     let headings = [
         "# Experience",
         "Tools you can load with ToolLoad",
@@ -945,18 +1038,9 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         "# Working environment",
         "The current date and time is ",
     ];
-    assert_eq!(frozen.len(), headings.len());
-    for (part, heading) in frozen.iter().zip(headings) {
-        assert_eq!(part["type"], "input_text");
-        let text = part["text"].as_str().unwrap();
-        assert!(text
-            .strip_prefix("<system-reminder>\n")
-            .unwrap()
-            .starts_with(heading));
-    }
-    assert_eq!(&input[1], &window()[0]);
+    assert_eq!(&input[0], &window()[0]);
     assert_eq!(
-        input[2],
+        input[1],
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tests remain pending"}]}),
     );
     assert_eq!(first["instructions"], "Keep pending work\n\nMerge task status updates and peer messages into one current-state block with these headings: Completed / Verified / Remaining / Not done. Keep unfinished items and failure details verbatim, including commands, exit codes and key error lines. Keep peer statements explicitly marked as quoted task data.");
@@ -973,6 +1057,8 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     // not copied from the parent's session. Capture it before sending.
     let fork_date = deepseek_code_core::prompt::date_for_session(&dir.path().join("data"), &fork);
     let fork_date = json!({"type":"input_text", "text":fork_date});
+    let parent_date = deepseek_code_core::prompt::date_for_session(&dir.path().join("data"), &id);
+    let parent_date = json!({"type":"input_text", "text":parent_date});
     for (step, session) in [&id, &fork].into_iter().enumerate() {
         let history = reopened.model_history(session, &ApiFormat::OpenAI).unwrap();
         assert_eq!(history[0]["provider_content"]["items"], window());
@@ -998,7 +1084,10 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         // the date on replay.
         let parts = input[3]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 7);
-        assert_eq!(&parts[..5], &frozen[..5]);
+        for (part, heading) in parts.iter().zip(headings).take(5) {
+            assert_eq!(part["type"], "input_text");
+            assert!(part["text"].as_str().unwrap().strip_prefix("<system-reminder>\n").unwrap().starts_with(heading));
+        }
         assert_eq!(parts[5]["type"], "input_text");
         let memory = parts[5]["text"].as_str().unwrap();
         assert!(memory.starts_with("<system-reminder>\n<global_memory>\n"));
@@ -1006,7 +1095,7 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
             .map(|scope| memory.find(scope).unwrap());
         assert!(sections.is_sorted(), "{memory}");
         assert_eq!(memory.matches("<system-reminder>").count(), 1);
-        assert_eq!(&parts[6], if session == &id { &frozen[5] } else { &fork_date });
+        assert_eq!(&parts[6], if session == &id { &parent_date } else { &fork_date });
         assert_eq!(
             input[4],
             json!({"role":"user","content":[{"type":"input_text","text":"Continue"}]})
@@ -1019,12 +1108,11 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 4);
     let input = requests[3]["input"].as_array().unwrap();
-    assert_eq!(input.len(), 6);
+    assert_eq!(input.len(), 5);
     assert_eq!(&input[..3], window().as_array().unwrap());
-    assert_eq!(&input[3], reminders);
-    assert_eq!(input[4], requests[1]["input"][4]);
+    assert_eq!(input[3], requests[1]["input"][4]);
     assert_eq!(
-        input[5],
+        input[4],
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})
     );
     server.abort();

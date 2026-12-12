@@ -1,5 +1,6 @@
 use super::outcome::{pending_status, ToolOutcome};
 use crate::db::session_store::settings::Microcompact;
+use crate::native_engine::token_counter::TokenCounter;
 use serde_json::{json, Value};
 
 const KEEP_RECENT: usize = 10;
@@ -97,36 +98,51 @@ fn clear_tool_result_slots(messages: &mut [Value], limit: usize) {
     }
 }
 
-/// Render the standalone frontend's durable tool-result window. The caller
-/// decides whether this is an actual turn that should advance the cursor.
-fn estimated_json_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(b) => if *b { 4 } else { 5 },
-        Value::Number(n) => n.to_string().len(),
-        Value::String(s) => s.len() + 2,
-        Value::Array(items) => {
-            2 + items
-                .iter()
-                .map(|item| estimated_json_bytes(item) + 1)
-                .sum::<usize>()
-        }
-        Value::Object(map) => {
-            2 + map
-                .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "encrypted_content" | "signature"))
-                .map(|(key, val)| key.len() + 4 + estimated_json_bytes(val))
-                .sum::<usize>()
-        }
-    }
+/// Everything since the last assistant message may be awaiting first delivery,
+/// including a parallel batch larger than KEEP_RECENT followed by a user steer.
+fn delivered_end(rows: &[Value]) -> usize {
+    rows.iter()
+        .rposition(|row| row["role"] == "assistant")
+        .unwrap_or(0)
 }
 
-fn estimate_history_tokens(history: &[Value]) -> usize {
-    history
-        .iter()
-        .map(estimated_json_bytes)
-        .sum::<usize>()
-        .div_ceil(3)
+/// Last resort for an oversized request copy. Only discard old results until
+/// the window fits. A new unbounded Read gets a preview, never a placeholder.
+pub(crate) fn fit_tool_results(rows: &mut [Value], capacity: usize) {
+    let end = delivered_end(rows);
+    let mut eligible = count_tool_result_slots(rows).saturating_sub(KEEP_RECENT);
+    let mut excess = TokenCounter::estimate(rows).saturating_sub(capacity);
+    for row in &mut rows[..end] {
+        if eligible == 0 || excess == 0 {
+            break;
+        }
+        let one = std::slice::from_mut(row);
+        let slots = count_tool_result_slots(one);
+        if slots > 0 {
+            let before = TokenCounter::estimate(one);
+            clear_tool_result_slots(one, eligible);
+            excess = excess.saturating_sub(before.saturating_sub(TokenCounter::estimate(one)));
+            eligible = eligible.saturating_sub(slots);
+        }
+    }
+    if TokenCounter::estimate(rows) <= capacity {
+        return;
+    }
+    let limit = crate::performance::MODEL_TOOL_OUTPUT_BYTES;
+    let preview = |content: &mut Value| {
+        if let Some(text) = content.as_str().filter(|s| s.len() > limit) {
+            *content = Value::String(crate::performance::head_tail_preview(text, limit));
+        }
+    };
+    for row in rows {
+        if row["role"] == "tool" {
+            preview(&mut row["content"]);
+        } else if let Some(blocks) = row["content"].as_array_mut() {
+            for block in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                preview(&mut block["content"]);
+            }
+        }
+    }
 }
 
 pub fn replay(
@@ -134,20 +150,24 @@ pub fn replay(
     state: &mut Microcompact,
     window: Option<u32>,
 ) -> anyhow::Result<bool> {
-    let len = history.len();
-    clear_tool_results(&mut history[..state.through.min(len)]);
-    clear_tool_result_slots(history, state.cleared_results);
-    let estimated = estimate_history_tokens(history);
-    let next_through = through(state.through, len, estimated, window);
+    let end = delivered_end(history);
+    clear_tool_results(&mut history[..state.through.min(end)]);
+    clear_tool_result_slots(&mut history[..end], state.cleared_results);
+    if window.is_none() {
+        return Ok(false);
+    }
+    let estimated = TokenCounter::estimate(history);
+    let next_through = through(state.through, history.len(), estimated, window).min(end);
     let total_slots = count_tool_result_slots(history);
-    let next_slots = through(state.cleared_results, total_slots, estimated, window);
+    let next_slots = through(state.cleared_results, total_slots, estimated, window)
+        .min(count_tool_result_slots(&history[..end]));
     if next_through == state.through && next_slots == state.cleared_results {
         return Ok(false);
     }
     state.through = next_through;
     state.cleared_results = next_slots;
-    clear_tool_results(&mut history[..next_through.min(len)]);
-    clear_tool_result_slots(history, next_slots);
+    clear_tool_results(&mut history[..next_through]);
+    clear_tool_result_slots(&mut history[..end], next_slots);
     Ok(true)
 }
 

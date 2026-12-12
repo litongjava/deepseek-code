@@ -81,7 +81,7 @@ fn fit_admitted_inputs(rows: &mut [Value], capacity: usize) -> Result<bool> {
     if TokenCounter::estimate(rows) <= capacity {
         return Ok(false);
     }
-    crate::services::compaction::clear_tool_results(rows);
+    crate::services::compaction::microcompact::fit_tool_results(rows, capacity);
     anyhow::ensure!(
         TokenCounter::estimate(rows) <= capacity,
         "Context overflow: the current turn's admitted inputs exceed the model window"
@@ -555,9 +555,8 @@ impl ToolLoopExecutor {
     }
 
     /// Check the session's `/autocompact` threshold between tool iterations.
-    /// When crossed, try lightweight `microcompact` first; if context still
-    /// meets the threshold, run a real durable compaction (native or LLM) and
-    /// roll over the active assistant segment so the turn continues seamlessly.
+    /// Compact the active segment before prefix-only replay runs out of room.
+    /// Only a failed generation may advance the microcompact cursor.
     pub(super) async fn maybe_mid_turn_auto_compact<
         M: serde::Serialize + serde::de::DeserializeOwned + Clone,
     >(
@@ -599,6 +598,10 @@ impl ToolLoopExecutor {
         let Some(threshold) = prefs.autocompact_tokens(context_window) else {
             return Ok(MidTurnCompact::Unmanaged);
         };
+        // A high configured threshold can leave less than the output reserve.
+        // Only the mid-turn path can roll over a single, still-active segment.
+        let capacity = context_window.saturating_sub(u64::from(self.max_tokens));
+        let threshold = threshold.min(capacity + 1);
         let values = |messages: &[M]| {
             messages
                 .iter()
@@ -954,17 +957,22 @@ impl ToolLoopExecutor {
 
     fn text_summary_input<M: serde::Serialize>(
         &self,
-        canonical: &[Value],
+        rows: Vec<Value>,
         encode: WireRowEncoder<M>,
-        prepared: PreparedRequest,
+        mut prepared: PreparedRequest,
     ) -> Result<(Vec<Value>, super::super::followup::WireRequest)> {
-        let rendered = self.render_canonical_history(canonical, encode)?;
+        // Omit only host additions, never parse or trim the user's own text or attachments.
+        let mut additions = self.message_additions(&rows);
+        if let Some(first) = rows.iter().position(|row| row["role"] == "user") {
+            additions[first] = Default::default();
+        }
+        let rendered = self.render_with_additions(rows, &additions, encode)?;
+        prepared.system_prompt = None;
         let wire = self.build_history_wire(&rendered.wire_rows, prepared, None)?;
         Ok((rendered.normalized, wire))
     }
 
     /// The native endpoint and its fallback serialize the same frozen rows.
-    /// Text-only providers retain their normal turn wire for cache-prefix replay.
     pub(in crate::native_engine) async fn generate_compaction_snapshot(
         &self,
         shard: &crate::db::session_store::SessionDb,
@@ -977,7 +985,18 @@ impl ToolLoopExecutor {
     ) -> Result<crate::services::compaction::GeneratedSummary> {
         use crate::services::compaction::{checkpoint::Checkpoint, native, STATE_INSTRUCTIONS};
         let system = format!("{system}\n\n{STATE_INSTRUCTIONS}");
-        let prepared = self.prepare_summary_request(shard, history.request.take())?;
+        let mut prepared = self.prepare_summary_request(shard, history.request.take())?;
+        // Only in-flight host windows are already rendered. Drop their tracked
+        // reminder row before consolidation can change its position.
+        if let Some(at) = self
+            .in_flight_window
+            .as_ref()
+            .and_then(|live| live.reminder_row)
+        {
+            if at < history.rows.len() {
+                history.rows.remove(at);
+            }
+        }
         let canonical = history.with_consolidated_rows(
             shard,
             self.parent_message_id.is_some(),
@@ -990,10 +1009,10 @@ impl ToolLoopExecutor {
         let (mut rows, mut wire, native_result) = if !native_transport {
             let (rows, wire) = match self.provider.provider.api_format {
                 ApiFormat::Anthropic => {
-                    self.text_summary_input(&canonical, Self::render_anthropic_rows, prepared)?
+                    self.text_summary_input(canonical, Self::render_anthropic_rows, prepared)?
                 }
                 ApiFormat::OpenAI => {
-                    self.text_summary_input(&canonical, Self::render_openai_rows, prepared)?
+                    self.text_summary_input(canonical, Self::render_openai_rows, prepared)?
                 }
             };
             (rows, wire, None)
@@ -1003,20 +1022,6 @@ impl ToolLoopExecutor {
                 self.preview_large_results(&mut rows)?;
             }
             multimodal::normalize_rows(&mut rows)?;
-            // Durable rows lack the user-role host prefix used on main requests.
-            // In-flight rows are already rendered, including this prefix.
-            if self.in_flight_window.is_none() {
-                if let Some(first) = rows.iter().position(|row| row["role"] == "user") {
-                    if let Some((offset, reminders)) = project_memory_context::boundary_reminders(
-                        &self.context_reminders,
-                        &rows[first]["provider_content"],
-                    ) {
-                        rows.insert(first + offset, serde_json::to_value(reminders)?);
-                    }
-                }
-            }
-            self.remove_compaction_indexes(&mut rows);
-            let wire = self.build_history_wire(&rows, prepared, None)?;
             let compact_instructions = format!("{focus}\n\n{STATE_INSTRUCTIONS}");
             let mut result = native::generate(
                 &rows,
@@ -1027,6 +1032,12 @@ impl ToolLoopExecutor {
                 options.clone(),
             )
             .await;
+            // The main header is only for local accounting on native success.
+            // A fallback request must not replay it as system/developer content.
+            if result.is_err() {
+                prepared.system_prompt = None;
+            }
+            let wire = self.build_history_wire(&rows, prepared, None)?;
             if has_main_turn {
                 if let Ok(generated) = &mut result {
                     // `/responses/compact` omits the main turn's system/developer
@@ -1173,7 +1184,7 @@ impl ToolLoopExecutor {
                 .render_canonical_history(&self.messages, encode)?
                 .wire_rows;
             window.extend(tail);
-            Self::fit_pressure_window(window, capacity)
+            Self::fit_pressure_window(window, capacity).map(drop)
         })();
         let after = rebuilt
             .as_ref()
@@ -1195,13 +1206,14 @@ impl ToolLoopExecutor {
     fn fit_pressure_window<M: serde::Serialize + serde::de::DeserializeOwned>(
         window: &mut Vec<M>,
         capacity: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut rows = window
             .iter()
             .map(serde_json::to_value)
             .collect::<serde_json::Result<Vec<_>>>()?;
-        if TokenCounter::estimate(&rows) > capacity {
-            crate::services::compaction::clear_tool_results(&mut rows);
+        let changed = TokenCounter::estimate(&rows) > capacity;
+        if changed {
+            crate::services::compaction::microcompact::fit_tool_results(&mut rows, capacity);
             anyhow::ensure!(TokenCounter::estimate(&rows) <= capacity,
                 "Context overflow: the admitted inputs and required context exceed the model window");
             *window = rows
@@ -1209,7 +1221,7 @@ impl ToolLoopExecutor {
                 .map(serde_json::from_value)
                 .collect::<serde_json::Result<_>>()?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     // A live window can refresh its durable prefix. A summary already owns
@@ -1256,6 +1268,15 @@ impl ToolLoopExecutor {
             _ => false,
         };
         let mut estimated = TokenCounter::estimate(&rows);
+        // Don't overturn the mid-turn decision using a second, uncalibrated
+        // estimate of the same prefix. Pending inputs still need the cut below.
+        if mid_turn_managed
+            && self.pending_inputs.is_empty()
+            && self.last_reported_input_tokens.is_some()
+            && self.estimated_input_tokens(estimated as u64) <= capacity as u64
+        {
+            return Ok(false);
+        }
         let mut trimmed = false;
         let host_cut = if let Some(live) = &self.in_flight_window {
             // Protect the newest complete exchange. If only the preceding
@@ -1521,12 +1542,7 @@ impl ToolLoopExecutor {
                 anyhow::ensure!(end <= persisted_len, "Invalid native compaction cut");
                 fit_admitted_inputs(&mut rows[end..], capacity)?;
                 let result = self
-                    .generate_auto_compaction(
-                        gate,
-                        &shard,
-                        snapshot,
-                        self.system_prompt.as_deref().unwrap_or(""),
-                    )
+                    .generate_auto_compaction(gate, &shard, snapshot, "")
                     .await;
                 let (generated, mut record) = match result {
                     Ok(pair) => pair,
@@ -1560,8 +1576,7 @@ impl ToolLoopExecutor {
                     )
                     .await;
             }
-            Self::fit_pressure_window(window, capacity)?;
-            return Ok(microcompact_changed);
+            return Ok(Self::fit_pressure_window(window, capacity)? || microcompact_changed);
         }
 
         // Compress only the history preceding the current typed exchange. Its
@@ -1612,7 +1627,7 @@ impl ToolLoopExecutor {
         self.remove_compaction_indexes(&mut rows);
         self.remove_compaction_indexes(&mut suffix);
         if protected.is_some() && TokenCounter::estimate(&suffix) > capacity {
-            crate::services::compaction::clear_tool_results(&mut suffix);
+            crate::services::compaction::microcompact::fit_tool_results(&mut suffix, capacity);
             if durable_len.is_none() && TokenCounter::estimate(&suffix) > capacity {
                 // The summary planner can split an input too large for a normal turn.
                 return Ok(microcompact_changed);
@@ -1679,7 +1694,10 @@ impl ToolLoopExecutor {
                 })
                 .collect();
             if TokenCounter::estimate(&compressed) > capacity {
-                crate::services::compaction::clear_tool_results(&mut compressed);
+                crate::services::compaction::microcompact::fit_tool_results(
+                    &mut compressed,
+                    capacity,
+                );
                 if durable_len.is_none() && TokenCounter::estimate(&compressed) > capacity {
                     return Ok(microcompact_changed);
                 }

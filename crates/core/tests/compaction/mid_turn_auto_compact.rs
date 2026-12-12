@@ -574,6 +574,22 @@ fn assert_main_request_rules(body: &Value, system: &Value, standalone: bool) {
     }
 }
 
+fn assert_summary_only(body: &Value) {
+    let wire = body.to_string();
+    for marker in [
+        "compact-global-rule",
+        "compact-project-rule",
+        "# Shell and tool batching",
+        "# Working environment",
+        "The current date and time is",
+        "You are deepseek code",
+    ] {
+        assert!(!wire.contains(marker), "main prompt in compaction: {marker}");
+    }
+    assert!(wire.contains("Inspect evidence.txt and summarize findings"));
+    assert!(wire.contains("BULKY_EVIDENCE_MARKER"));
+}
+
 #[tokio::test]
 async fn openai_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
     let prefs = Preferences {
@@ -586,6 +602,7 @@ async fn openai_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
     // 1) Initial main request -> 2) mid-turn compaction request -> 3) resumed main request.
     assert_eq!(calls.len(), 3, "expected main + compact + main calls");
     assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         let system = body["messages"]
             .as_array()
@@ -706,6 +723,7 @@ async fn anthropic_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
 
     assert_eq!(calls.len(), 3, "expected main + compact + main calls");
     assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         assert_main_request_rules(body, &body["system"], true);
     }
@@ -742,6 +760,7 @@ async fn native_responses_mid_turn_auto_compact_uses_responses_compact_and_conti
 
     assert_eq!(calls.len(), 4, "expected main, compact and two replay requests");
     assert!(calls[1].0.ends_with("/responses/compact"));
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         assert_main_request_rules(body, &body["instructions"], false);
     }
@@ -752,7 +771,12 @@ async fn native_responses_mid_turn_auto_compact_uses_responses_compact_and_conti
             let system = body["instructions"].to_string().matches(marker).count();
             let total = body.to_string().matches(marker).count();
             eprintln!("request {i} {path} {marker:?}: user={user} instructions={system} total={total}");
-            assert_eq!((user, system, total), (1, 0, 1), "request {i}: {marker}");
+            let expected = usize::from(i != 1 || marker.starts_with("Inspect"));
+            assert_eq!(
+                (user, system, total),
+                (expected, 0, expected),
+                "request {i}: {marker}"
+            );
         }
     }
     let resumed_input = calls[2].2["input"].as_array().unwrap();
@@ -990,21 +1014,19 @@ async fn autocompact_off_disables_mid_turn_auto_compact() {
 }
 
 #[tokio::test]
-async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_failure() {
+async fn anthropic_summary_failure_preserves_the_entire_unseen_parallel_batch() {
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let big_file = dir.path().join("big.txt");
     let small_file = dir.path().join("small.txt");
-    // ~100 KB (>24,000 estimated history tokens) read in slot 0, followed by 10 tiny reads so microcompact
-    // clears slot 0 while keeping the last 10 tool_result blocks, dropping well below 24,000.
-    std::fs::write(&big_file, "OLD_LARGE_RESULT_TOKEN ".repeat(4400)).unwrap();
+    // Exceed the threshold but leave room for the full main request on failure.
+    std::fs::write(&big_file, "FRESH_LARGE_RESULT_TOKEN ".repeat(3800)).unwrap();
     std::fs::write(&small_file, "tiny").unwrap();
 
     let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(dir.path(), "fixture-model", "fixture").unwrap();
-    // 50% of 48,000 = 24,000 tokens threshold. After 11 reads, slot 0 is older than KEEP_RECENT (10),
-    // so microcompact clears slot 0 and drops total well below 24,000 after summary generation fails.
+    // Slot zero is outside the last ten results, but still part of the new batch.
     store
         .db
         .open_session(&id)
@@ -1084,7 +1106,7 @@ async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_f
             "name": "fixture-model",
             "enabled": true,
             "max_tokens": 1000,
-            "context_window": 48000,
+            "context_window": 60000,
             "supports_web_search": false
         }]
     }))
@@ -1140,11 +1162,11 @@ async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_f
         })
         .collect();
     assert_eq!(kinds, [Some("turn"), Some("compaction"), Some("turn")]);
-    assert!(calls[1].1.to_string().contains("OLD_LARGE_RESULT_TOKEN"));
+    assert!(calls[1].1.to_string().contains("FRESH_LARGE_RESULT_TOKEN"));
     let second_body = calls[2].1.to_string();
-    assert!(second_body.contains("[Old tool result content cleared to save context]"));
-    assert!(!second_body.contains("OLD_LARGE_RESULT_TOKEN"));
-    assert!(events.iter().any(|e| matches!(
+    assert!(!second_body.contains("[Old tool result content cleared to save context]"));
+    assert!(second_body.contains("FRESH_LARGE_RESULT_TOKEN"));
+    assert!(!events.iter().any(|e| matches!(
         e,
         EngineEvent::CompactionNotice(msg) if msg.contains("cleared older tool results as fallback")
     )));

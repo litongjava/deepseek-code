@@ -106,8 +106,16 @@ impl Fixture {
 }
 
 fn answer(text: &str) -> Response {
+    stream_answer(text, None)
+}
+
+fn stream_answer(text: &str, input: Option<u32>) -> Response {
     let chunk = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
-    let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let mut stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    if let Some(input) = input {
+        stop["usage"] =
+            json!({"prompt_tokens": input, "completion_tokens": 32, "total_tokens": input + 32});
+    }
     (
         [("content-type", "text/event-stream")],
         format!("data: {chunk}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
@@ -232,14 +240,18 @@ async fn compressed_chat(large: bool, edited: bool) {
     // Older replies still put this replay above the compression threshold.
     let window = if large && !edited { 14_000 } else { 12_800 };
     let server = fixture
-        .serve(window, move |body, _| {
+        .serve(window, move |body, compact| {
+            assert!(!compact, "expected local compression, not a model summary");
             assert_eq!(body["stream"], true);
             capture.lock().unwrap().push(body["messages"].to_string());
-            if large {
-                answer(&"The project build finished. ".repeat(100))
+            // The long reply alone adds ~8.6k to the pre-turn estimate. Leave
+            // headroom there so only replay of the next prompt crosses the limit.
+            let text = if large {
+                "The project build finished. ".repeat(100)
             } else {
-                answer(&"older conversation material. ".repeat(890))
-            }
+                "older conversation material. ".repeat(890)
+            };
+            stream_answer(&text, Some(if large { 2_000 } else { 500 }))
         })
         .await;
     let prior = if large { 4 } else { 1 };

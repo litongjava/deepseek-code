@@ -163,7 +163,17 @@ async fn check_unchanged_rows(format: &str, model: &str) -> anyhow::Result<()> {
         assert!(instruction.to_string().contains("Keep pending work"));
         let suffix = format!(",{}", serde_json::to_string(instruction)?);
         assert_eq!(summary.matches(&suffix).count(), 1);
-        assert_eq!(summary.replacen(&suffix, "", 1), main, "{format}");
+        assert!(!summary.contains("# Working environment"));
+        assert!(!summary.contains("Custom session instructions"));
+        let compact_rows = summary_body["messages"].as_array().unwrap();
+        let first_user = rows.iter().position(|row| row["role"] == "user").unwrap();
+        assert_eq!(compact_rows[0]["role"], "user");
+        assert_eq!(
+            &compact_rows[1..compact_rows.len() - 1],
+            &rows[first_user + 1..],
+            "{format}"
+        );
+        assert_eq!(summary_body["tools"], main_body["tools"]);
     }
     f.finish().await;
     Ok(())
