@@ -399,7 +399,7 @@ impl ToolLoopExecutor {
             .and_then(crate::data_layout::data_root_of)
             .map(|root| (root.to_path_buf(), self.conv_id.clone().unwrap_or_default()));
         let history = self.session_search_storage();
-        let (options, recorded_parent) = match &history {
+        let (mut options, recorded_parent) = match &history {
             Some(storage) => super::super::request_options::RequestOptions::with_recording_parent(
                 storage,
                 self.conv_id.as_deref(),
@@ -425,6 +425,13 @@ impl ToolLoopExecutor {
             let job = crate::services::background_sessions::read_job(&dir).ok()?;
             (job.parent_session_id != session).then_some(job.parent_session_id)
         });
+        // In-process children can inherit the parent's binding, not its socket.
+        if self.delegation_depth > 0 {
+            options.purpose = "subagent".into();
+        } else if let Some(pool) = self.provider.codex_pool() {
+            options.codex_pool = pool;
+        }
+        let mut sockets = super::super::codex_websocket::Turn::new(&options);
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
         let main_turn = self.delegation_depth == 0 && parent_session.is_none();
@@ -449,6 +456,14 @@ impl ToolLoopExecutor {
             .await;
         if result.is_ok() {
             async_hook_guard.0 = None;
+        }
+        if result.as_ref().is_ok_and(|(_, reason)| {
+            !matches!(
+                reason.as_deref(),
+                Some("cancelled" | "interrupted" | "error" | "failed" | "stream_error")
+            )
+        }) {
+            sockets.completed();
         }
         result
     }

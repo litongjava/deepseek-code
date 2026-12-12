@@ -974,17 +974,13 @@ pub(super) async fn stream_body(
                         .record_transport(&api, &body, provider.model.context_window, max_tokens, Some(vision), &url, &provider.model.id)
                         .await;
                 }
-                checked_response(
-                    super::request_recording::send(
-                        request,
-                        &options.clone().observed(capture.as_ref()),
-                        &provider,
-                        &api,
-                        true,
-                    )
-                    .await?,
+                let options = options.observed(capture.as_ref());
+                let codex = (protocol == "openai-codex-responses").then_some(body);
+                let response = super::request_recording::send_with_transport(
+                    request, &options, &provider, &api, true, codex,
                 )
-                .await
+                .await?;
+                checked_response(response).await
             })
         }
     };
@@ -1019,6 +1015,7 @@ fn provider_decoder(
     idle: super::stream_retry::BodyIdle,
 ) -> super::stream_retry::DecodedStream {
     Box::pin(async_stream::try_stream! {
+        let websocket = response.extensions().get::<super::codex_websocket::Framed>().is_some();
         let bytes = idle.bytes(response);
         futures::pin_mut!(bytes);
         let mut pending = Vec::new();
@@ -1049,7 +1046,10 @@ fn provider_decoder(
                 }
             };
             pending.extend_from_slice(&part);
-            if pending.len() > 16 * 1024 * 1024 { Err(anyhow::anyhow!("Provider SSE frame exceeds 16 MiB"))?; }
+            if !websocket && pending.len() > 16 * 1024 * 1024 { Err(anyhow::anyhow!("Provider SSE frame exceeds 16 MiB"))?; }
+            if websocket && pending.len() > super::codex_websocket::MAX_MESSAGE + 8 {
+                Err(anyhow::anyhow!("Provider WebSocket frame exceeds 64 MiB"))?;
+            }
             if api == "bedrock-converse-stream" {
                 while let Some(value) = bedrock::next(&mut pending)? {
                     barrier = true;
@@ -1073,6 +1073,10 @@ fn provider_decoder(
                     continue;
                 }
                 let value: Value = serde_json::from_str(&data).context("Invalid provider SSE JSON")?;
+                if websocket && barrier && matches!(value["type"].as_str(), Some("error" | "response.failed")) {
+                    let failure = super::codex_websocket::stream_failure(&value);
+                    Err(anyhow::Error::new(failure))?;
+                }
                 if !barrier && (!value["error"].is_null() || value["type"] == "error") {
                     let payload = if !value["error"].is_null() {
                         &value["error"]

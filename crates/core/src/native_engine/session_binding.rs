@@ -126,6 +126,8 @@ impl BindingSnapshot {
 
 #[derive(Clone, Default)]
 pub struct SessionBinding {
+    // Keep continuations only for the lifetime of this open session, never in a snapshot.
+    codex_pool: Arc<super::codex_websocket::Pool>,
     state: Arc<std::sync::OnceLock<Arc<RwLock<Arc<BindingSnapshot>>>>>,
     authority: Arc<RwLock<Option<BindingAuthority>>>,
 }
@@ -185,6 +187,11 @@ impl std::fmt::Debug for SessionBinding {
 }
 
 impl SessionBinding {
+    /// End a live conversation even if a worker still holds a binding handle.
+    pub fn close_model_transport(&self, session: &str) {
+        self.codex_pool.end(session);
+    }
+
     pub fn track(&self, db: &Arc<crate::db::DbManager>, session: &str) {
         *self.authority.write().unwrap_or_else(|e| e.into_inner()) =
             Some(BindingAuthority::Shared(Arc::downgrade(db), session.into()));
@@ -317,6 +324,10 @@ impl SessionBinding {
 }
 
 impl ResolvedProvider {
+    pub(super) fn codex_pool(&self) -> Option<Arc<super::codex_websocket::Pool>> {
+        Some(self.provider.lease.as_ref()?.handle.codex_pool.clone())
+    }
+
     pub fn ensure_current(&self) -> Result<()> {
         if let Some(lease) = &self.provider.lease {
             lease.handle.check_generation(lease.generation)?;
